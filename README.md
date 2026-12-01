@@ -48,7 +48,7 @@ An existing file opens directly. A missing file opens the Create form with that 
 
 ## Collection tree
 
-The **Collections** tab groups requests under expandable collection folders. Empty collections are retained.
+The collection tab shows the workspace name and groups requests under expandable collection folders. Empty collections are retained.
 
 | Control | Action |
 | --- | --- |
@@ -56,10 +56,10 @@ The **Collections** tab groups requests under expandable collection folders. Emp
 | Left / Right | Collapse / expand a folder; Left on a request selects its parent |
 | Enter / click a folder | Collapse / expand it |
 | Enter / click a request | Open it for editing |
-| **+ Folder** / Ctrl+G | Create a collection |
+| **+ Collection ^G** / Ctrl+G | Create a collection. The button label shortens on narrow terminals. |
 | **Rename F7** / F7 | Rename selected collection, including its requests |
 | **Delete** / Delete | Delete selected request or collection, with confirmation |
-| **+ Request** / Ctrl+N | Create a request in the selected collection |
+| **+ Request ^N** / Ctrl+N | Create a request in the selected collection |
 | Ctrl+D | Duplicate the current request in the selected collection |
 | **Collection · move** | Pick another collection for the current request |
 
@@ -129,7 +129,7 @@ Click controls, tree nodes, tabs, or text fields. Click text to position its cur
 
 Ctrl+C copies selected text, or the whole focused text field when nothing is selected. In the tree it copies the selected folder name or request URL. In the response viewer it copies the selected text, or the complete loaded body/headers document when nothing is selected. Drag over output text or use Shift+arrows to select; Ctrl+A selects the full document. Body and Headers have separate selection and scroll state. The output is read-only. Ctrl+C never quits. Ctrl+V pastes into the active editor, replacing a selection; single-line fields strip line breaks. Bracketed terminal paste also works. Replacing selected text records deletion and insertion separately, so undoing a replacement takes two Ctrl+Z presses.
 
-Desktop clipboard integration uses arboard on Linux (Wayland/X11), macOS, and Windows. If unavailable, an internal clipboard keeps Ctrl+C/V working within postrust. Set `POSTRUST_CLIPBOARD=internal` to force this mode. Terminal paste, often Ctrl+Shift+V, remains available in remote sessions.
+Ctrl+C asks the terminal to write to its host clipboard using OSC 52. The terminal and any multiplexer in the session must allow OSC 52 writes. Use your terminal's paste shortcut, often Ctrl+Shift+V, to paste from its host clipboard, including over SSH. Ctrl+V reads the desktop clipboard where postrust runs and falls back to the text last copied in postrust if the desktop clipboard is unavailable. Set `POSTRUST_CLIPBOARD=internal` to limit Ctrl+C and Ctrl+V to postrust's internal clipboard.
 
 ## Local storage
 
@@ -139,7 +139,7 @@ Ctrl+S saves requests, collections, the environment, and history. Saves use a te
 
 Postman collection import/export, multipart uploads, cookie management, OAuth flows, scripts/assertions, WebSocket, and binary downloads are not implemented.
 
-Linux is verified with real terminal smoke tests. Clipboard integration supports macOS and Windows through arboard; native builds and terminal behavior on those platforms have not yet been verified.
+Linux is verified with real terminal smoke tests. Desktop clipboard reads use arboard on Linux, macOS, and Windows. Native builds and terminal behavior on macOS and Windows have not yet been verified.
 
 ## Validate
 
@@ -168,6 +168,6 @@ GitHub Actions runs these checks and verifies the declared Rust 1.88 minimum. Th
 - `src/output.rs`: read-only response selection, copying and scrolling.
 - `src/model.rs`: workspace storage, collections, environment resolution and migration.
 - `src/http.rs`: request building, transport and response limits.
-- `src/clipboard.rs`: desktop clipboard and internal fallback.
+- `src/clipboard.rs`: terminal clipboard writes, desktop clipboard reads, and internal fallback.
 
 Uses Ratatui, Crossterm, ratatui-textarea, reqwest/Tokio, serde, and arboard. Follows standard Cargo layout and Rustfmt/Clippy defaults, with layout and interaction conventions taken from the adjacent dbrust project.

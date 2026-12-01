@@ -151,7 +151,7 @@ impl App {
             flight: None,
             client: http::client()?,
             clipboard: TextClipboard::default(),
-            status: "Choose a collection · Ctrl+N new request · Ctrl+G new collection".into(),
+            status: String::new(),
             dirty: false,
             quit: false,
             leave: false,
@@ -596,7 +596,9 @@ impl App {
                 dialog.focus = (dialog.focus + if back { 2 } else { 1 }) % 3;
             }
             KeyCode::Char('c') if ctrl && is_editor => {
-                self.clipboard.copy(copied(&dialog.editor));
+                if let Some(status) = self.clipboard.copy(copied(&dialog.editor)) {
+                    self.status = status.into();
+                }
             }
             KeyCode::Char('v') if ctrl && is_editor => {
                 if let Ok(content) = self.clipboard.paste() {
@@ -720,11 +722,9 @@ impl App {
         } else {
             self.output.copy(self.response_tab)
         };
-        self.status = if self.clipboard.copy(content) {
-            "Copied to clipboard".into()
-        } else {
-            "Copied to internal clipboard (desktop clipboard unavailable)".into()
-        };
+        if let Some(status) = self.clipboard.copy(content) {
+            self.status = status.into();
+        }
     }
     pub fn paste(&mut self, content: &str) {
         if let Some(dialog) = &mut self.dialog {
@@ -1146,7 +1146,6 @@ impl App {
         self.hits.push((Action::Focus(focus), rect));
     }
     pub fn draw(&mut self, frame: &mut Frame) {
-        background(frame);
         let area = frame.area();
         self.hits.clear();
         self.field_rects.fill(Rect::default());
@@ -1165,106 +1164,151 @@ impl App {
             }
             return;
         }
+        let status = if !self.dirty {
+            Text::from(self.status.as_str())
+        } else if self.status.is_empty() || self.status.starts_with("Saved ") {
+            Text::from("Unsaved")
+        } else {
+            Text::from(format!("Unsaved · {}", self.status))
+        };
+        let status_rows = if status.width() == 0 {
+            0
+        } else if status.height() == 1 && status.width() <= usize::from(area.width - 2) {
+            1
+        } else {
+            2
+        };
         let regions = Layout::vertical([
-            Constraint::Length(3),
-            Constraint::Length(1),
             Constraint::Min(18),
-            Constraint::Length(2),
-            Constraint::Length(2),
+            Constraint::Length(status_rows),
+            Constraint::Length(3),
         ])
         .split(area);
-        let top = Layout::horizontal([
-            Constraint::Min(15),
-            Constraint::Length(17),
-            Constraint::Length(18),
-            Constraint::Length(11),
-            Constraint::Length(11),
-        ])
-        .split(regions[0]);
-        frame.render_widget(
-            Paragraph::new(if top[0].width < 16 {
-                " postrust"
-            } else {
-                " postrust / HTTP"
-            })
-            .style(Style::default().fg(ACCENT).bold()),
-            Rect::new(top[0].x, top[0].y + 1, top[0].width, 1),
-        );
-        for (i, label, action) in [
-            (1, "F2 Workspaces", Action::Workspace),
-            (2, "F3 Environment", Action::Environment),
-            (3, "^S Save", Action::Save),
-            (4, "F1 Help", Action::Help),
-        ] {
-            self.draw_button(frame, label, top[i], action, false);
+        if status_rows != 0 {
+            frame.render_widget(
+                Paragraph::new(status)
+                    .wrap(Wrap { trim: false })
+                    .style(Style::default().fg(MUTED)),
+                regions[1].inner(Margin::new(1, 0)),
+            );
         }
-        frame.render_widget(
-            Paragraph::new(format!(
-                " {}{}",
-                self.workspace.name,
-                if self.dirty { " · unsaved" } else { "" }
-            ))
-            .style(Style::default().fg(MUTED)),
-            regions[1],
-        );
         let columns = Layout::horizontal([
             Constraint::Length((area.width / 4).clamp(28, 36)),
             Constraint::Min(44),
         ])
-        .split(regions[2]);
+        .split(regions[0]);
         self.draw_tree(frame, columns[0]);
         if self.has_request() {
             self.draw_request(frame, columns[1]);
         } else {
-            frame.render_widget(Paragraph::new("No request selected\n\nChoose a collection, then click Request or press Ctrl+N.\nUse Folder / Ctrl+G to create a collection.").wrap(Wrap{trim:false}).block(panel(" Request ",false)),columns[1]);
+            frame.render_widget(
+                Paragraph::new("No request selected").block(panel(" Request ", false)),
+                columns[1],
+            );
         }
+        let (workspaces, environment) = if area.width >= 81 {
+            (("F2 Workspaces", 17), ("F3 Environment", 18))
+        } else {
+            (("F2 Spaces", 13), ("F3 Env.", 11))
+        };
+        let footer = Layout::horizontal([
+            Constraint::Min(24),
+            Constraint::Length(workspaces.1),
+            Constraint::Length(environment.1),
+            Constraint::Length(11),
+            Constraint::Length(11),
+        ])
+        .split(regions[2]);
+        let info = footer[0].inner(Margin::new(1, 0));
+        let width = usize::from(info.width);
+        let fit = |options: &[&'static str]| {
+            options
+                .iter()
+                .copied()
+                .map(Line::from)
+                .find(|line| line.width() <= width)
+                .unwrap_or_default()
+        };
+        let shortcuts = [
+            fit(&[
+                "↑↓ select · ←→ expand · Enter open",
+                "↑↓ select · ←→ expand",
+            ]),
+            fit(&[
+                "F4 editor tabs · F6 response tabs · F8 history",
+                "F6 output · F8 history",
+            ]),
+            fit(&[
+                "Tab focus · Alt+1–4 tabs · ^C/^V copy/paste · ^Q quit",
+                "Tab · ^C/^V · ^Q quit",
+            ]),
+        ];
         frame.render_widget(
-            Paragraph::new(format!(" {}", self.status))
-                .wrap(Wrap { trim: false })
-                .style(Style::default().fg(MUTED)),
-            regions[3],
+            Paragraph::new(Vec::from(shortcuts)).style(Style::default().fg(MUTED)),
+            info,
         );
-        frame.render_widget(
-            Paragraph::new(" Tab focus · Alt+1–4 tabs · F5 send · ^C copy · ^V paste · ^Q quit")
-                .style(Style::default().fg(MUTED)),
-            regions[4],
-        );
+        for (i, label, action) in [
+            (1, workspaces.0, Action::Workspace),
+            (2, environment.0, Action::Environment),
+            (3, "^S Save", Action::Save),
+            (4, "F1 Help", Action::Help),
+        ] {
+            self.draw_button(frame, label, footer[i], action, false);
+        }
         if self.dialog.is_some() {
-            self.draw_dialog(frame, area);
+            self.draw_dialog(
+                frame,
+                Rect {
+                    height: regions[2].y - area.y,
+                    ..area
+                },
+            );
+        }
+    }
+    fn draw_tree_buttons(&mut self, frame: &mut Frame, area: Rect) {
+        let [tabs, create, manage] = Layout::vertical([Constraint::Length(3); 3]).areas(area);
+        let columns = Layout::horizontal([
+            Constraint::Length(area.width.saturating_sub(19).max(16)),
+            Constraint::Fill(1),
+        ]);
+        let [project_button, history] = columns.areas(tabs);
+        let [request, collection] = columns.areas(create);
+        let [rename, delete] = columns.areas(manage);
+        let collection_label = match collection.width {
+            19.. => "+ Collection ^G",
+            13.. => "+ Coll ^G",
+            _ => "+ Col ^G",
+        };
+        let project = self
+            .workspace
+            .name
+            .trim()
+            .lines()
+            .next()
+            .unwrap_or("Collections");
+        let label = fit_label(project, usize::from(project_button.width - 4)).into_owned();
+        for (label, rect, action, active) in [
+            (
+                label.as_ref(),
+                project_button,
+                Action::Collections,
+                !self.history_mode,
+            ),
+            ("History", history, Action::History, self.history_mode),
+            ("+ Request ^N", request, Action::NewRequest, false),
+            (collection_label, collection, Action::NewCollection, false),
+            ("Rename F7", rename, Action::Rename, false),
+            ("Delete", delete, Action::Delete, false),
+        ] {
+            self.draw_button(frame, label, rect, action, active);
         }
     }
     fn draw_tree(&mut self, frame: &mut Frame, area: Rect) {
-        let parts = Layout::vertical([
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Min(6),
-            Constraint::Length(2),
-        ])
-        .split(area);
-        let tabs = Layout::horizontal([Constraint::Ratio(1, 2); 2]).split(parts[0]);
-        self.draw_button(
-            frame,
-            "Collections",
-            tabs[0],
-            Action::Collections,
-            !self.history_mode,
-        );
-        self.draw_button(
-            frame,
-            "History",
-            tabs[1],
-            Action::History,
-            self.history_mode,
-        );
-        let create = Layout::horizontal([Constraint::Ratio(1, 2); 2]).split(parts[1]);
-        self.draw_button(frame, "+ Request", create[0], Action::NewRequest, false);
-        self.draw_button(frame, "+ Folder", create[1], Action::NewCollection, false);
-        let manage = Layout::horizontal([Constraint::Ratio(1, 2); 2]).split(parts[2]);
-        self.draw_button(frame, "Rename F7", manage[0], Action::Rename, false);
-        self.draw_button(frame, "Delete", manage[1], Action::Delete, false);
-        self.list_rect = parts[3];
-        self.hits.push((Action::Focus(Focus::Requests), parts[3]));
+        let parts = Layout::vertical([Constraint::Length(9), Constraint::Min(6)]).split(area);
+        self.draw_tree_buttons(frame, parts[0]);
+        self.list_rect = parts[1];
+        self.hits
+            .push((Action::Focus(Focus::Requests), self.list_rect));
         let items: Vec<_> = if self.history_mode {
             self.workspace
                 .history
@@ -1323,29 +1367,18 @@ impl App {
                 self.tree_selected.min(items.len() - 1)
             })
         });
+        let title = if self.history_mode {
+            " History · Enter restores "
+        } else {
+            " Request tree "
+        };
         frame.render_stateful_widget(
             List::new(items)
-                .block(panel(
-                    if self.history_mode {
-                        " History · Enter restores "
-                    } else {
-                        " Request tree "
-                    },
-                    self.focus == Focus::Requests,
-                ))
+                .block(panel(title, self.focus == Focus::Requests))
                 .highlight_style(selected())
                 .highlight_symbol("› "),
-            parts[3],
+            self.list_rect,
             &mut self.list_state,
-        );
-        frame.render_widget(
-            Paragraph::new(if self.history_mode {
-                " Enter / click restores"
-            } else {
-                " ↑↓ select · ←→ expand\n ^G folder · ^N request"
-            })
-            .style(Style::default().fg(MUTED)),
-            parts[4],
         );
     }
     fn draw_request(&mut self, frame: &mut Frame, area: Rect) {
@@ -1375,8 +1408,8 @@ impl App {
             .push((Action::Focus(Focus::Collection), metadata[1]));
         let url = Layout::horizontal([
             Constraint::Length(10),
-            Constraint::Min(24),
-            Constraint::Length(10),
+            Constraint::Fill(1),
+            Constraint::Length(13),
         ])
         .split(parts[1]);
         frame.render_widget(
@@ -1538,21 +1571,29 @@ impl App {
                 frame.render_widget(
                     Paragraph::new(message)
                         .wrap(Wrap { trim: false })
-                        .block(panel(" Confirm deletion ", true))
-                        .style(Style::default().bg(BG)),
+                        .block(panel(" Confirm deletion ", true)),
                     parts[0],
                 );
             }
             DialogKind::Leave(picker) => {
-                frame.render_widget(Paragraph::new(if *picker{"Unsaved changes\nSave before choosing another workspace?\ns: Save · d: Discard · Esc: Cancel"}else{"Unsaved changes\nSave before quitting?\ns: Save · d: Discard · Esc: Cancel"}).wrap(Wrap{trim:false}).block(panel(" Unsaved changes ",true)).style(Style::default().bg(BG)),parts[0]);
+                let message = if *picker {
+                    "Unsaved changes\nSave before choosing another workspace?\ns: Save · d: Discard · Esc: Cancel"
+                } else {
+                    "Unsaved changes\nSave before quitting?\ns: Save · d: Discard · Esc: Cancel"
+                };
+                frame.render_widget(
+                    Paragraph::new(message)
+                        .wrap(Wrap { trim: false })
+                        .block(panel(" Unsaved changes ", true)),
+                    parts[0],
+                );
             }
             DialogKind::Help => {
                 frame.render_widget(
                     Paragraph::new(HELP)
                         .wrap(Wrap { trim: false })
                         .scroll((dialog.scroll, 0))
-                        .block(panel(" Help · ↑↓ / wheel scroll ", true))
-                        .style(Style::default().bg(BG)),
+                        .block(panel(" Help · ↑↓ / wheel scroll ", true)),
                     parts[0],
                 );
             }
@@ -1564,15 +1605,11 @@ impl App {
                 &dialog.error
             })
             .wrap(Wrap { trim: false })
-            .style(
-                Style::default()
-                    .fg(if dialog.error.is_empty() {
-                        MUTED
-                    } else {
-                        Color::LightRed
-                    })
-                    .bg(BG),
-            ),
+            .style(Style::default().fg(if dialog.error.is_empty() {
+                MUTED
+            } else {
+                Color::LightRed
+            })),
             parts[1],
         );
         let labels: &[&str] = match dialog.kind {
@@ -1642,7 +1679,7 @@ mod tests {
         app.mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: rect.x + 1,
-            row: rect.y + 1,
+            row: rect.y + rect.height / 2,
             modifiers: M::NONE,
         });
     }
@@ -1661,20 +1698,37 @@ mod tests {
     fn rendered_controls_fit_and_remain_aligned_at_supported_terminal_sizes() {
         let mut app = sample();
         std::fs::create_dir_all("target/ui-review").unwrap();
-        for (width, height) in [(72, 26), (80, 26), (100, 30), (120, 40), (160, 48)] {
+        for (width, height) in [
+            (72, 26),
+            (73, 26),
+            (80, 26),
+            (81, 26),
+            (100, 30),
+            (120, 40),
+            (160, 48),
+        ] {
             let mut terminal =
                 Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
             terminal.draw(|f| app.draw(f)).unwrap();
             let screen = snapshot(&terminal);
+            let (workspaces_label, environment_label) = if width >= 81 {
+                ("F2 Workspaces", "F3 Environment")
+            } else {
+                ("F2 Spaces", "F3 Env.")
+            };
+            let collection_label = match width {
+                140.. => "+ Collection ^G",
+                116.. => "+ Coll ^G",
+                _ => "+ Col ^G",
+            };
             for label in [
-                "F2 Workspaces",
-                "F3 Environment",
+                workspaces_label,
+                environment_label,
                 "^S Save",
                 "F1 Help",
-                "Collections",
                 "History",
-                "+ Request",
-                "+ Folder",
+                "+ Request ^N",
+                collection_label,
                 "Rename F7",
                 "Delete",
                 "Send F5",
@@ -1686,21 +1740,23 @@ mod tests {
                     "Missing {label} at {width}x{height}:\n{screen}"
                 );
             }
-            let title = screen
-                .lines()
-                .nth(1)
-                .unwrap()
-                .split('│')
-                .next()
-                .unwrap()
-                .trim();
-            assert_eq!(
-                title,
-                if width == 72 {
-                    "postrust"
-                } else {
-                    "postrust / HTTP"
-                }
+            assert!(!screen.contains("postrust / HTTP"));
+            assert!(!screen.contains("Choose a collection"));
+            assert!(!screen.contains("Unsaved"));
+            assert!(screen.lines().nth(1).unwrap().contains("School API"));
+            assert_eq!(app.field_rects[0].y, 0);
+            assert_eq!(app.list_rect.bottom(), app.response_rect.bottom());
+            assert_eq!(app.list_rect.bottom(), height - 3);
+            let mut footer = screen.lines().skip(usize::from(height - 3));
+            assert!(footer.next().unwrap().contains("↑↓ select · ←→ expand"));
+            let button_row = footer.next().unwrap();
+            assert!(button_row.contains("F6") && button_row.contains("F8 history"));
+            assert!(button_row.contains(environment_label));
+            let last_row = footer.next().unwrap();
+            assert!(
+                last_row.contains("Tab")
+                    && last_row.contains("^C/^V")
+                    && last_row.contains("^Q quit")
             );
             let buffer = terminal.backend().buffer();
             for (action, rect) in &app.hits {
@@ -1708,18 +1764,39 @@ mod tests {
                     action,
                     Action::Workspace | Action::Environment | Action::Save | Action::Help
                 ) {
-                    assert_eq!((rect.y, rect.height), (0, 3));
-                    let label = (rect.x + 1..rect.right() - 1)
-                        .map(|x| buffer[(x, rect.y + 1)].symbol())
-                        .collect::<String>();
-                    let left = label.chars().take_while(|c| *c == ' ').count();
-                    let right = label.chars().rev().take_while(|c| *c == ' ').count();
-                    assert_eq!(
-                        left, right,
-                        "Toolbar label has asymmetric padding at {width}x{height}: {label:?}"
-                    );
-                    assert!(left >= 1, "Toolbar label needs breathing room: {label:?}");
+                    assert_eq!((rect.y, rect.height), (height - 3, 3));
+                    if matches!(action, Action::Help) {
+                        assert_eq!(rect.right(), width);
+                    }
                 }
+                match action {
+                    Action::Focus(Focus::Send | Focus::Method)
+                    | Action::Workspace
+                    | Action::Environment
+                    | Action::Save
+                    | Action::Help
+                    | Action::Rename
+                    | Action::Delete
+                    | Action::Collections
+                    | Action::History => {
+                        assert_centered_label(buffer, rect.inner(Margin::new(1, 1)))
+                    }
+                    Action::NewRequest | Action::NewCollection => {
+                        assert_eq!(rect.height, 3);
+                        assert_eq!(rect.y, 3);
+                        assert_eq!(buffer[(rect.x, rect.y)].symbol(), "┌");
+                        assert_eq!(buffer[(rect.x, rect.bottom() - 1)].symbol(), "└");
+                        assert_centered_label(buffer, rect.inner(Margin::new(1, 1)));
+                    }
+                    Action::RequestTab(_) | Action::ResponseTab(_) => {
+                        assert_centered_label(buffer, *rect);
+                    }
+                    Action::Focus(_) => {}
+                }
+            }
+            for row in [3, 6] {
+                assert_eq!(buffer[(app.list_rect.x, row - 1)].symbol(), "└");
+                assert_eq!(buffer[(app.list_rect.x, row)].symbol(), "┌");
             }
             for (i, (_, rect)) in app.hits.iter().enumerate() {
                 assert!(rect.right() <= width && rect.bottom() <= height);
@@ -1739,17 +1816,35 @@ mod tests {
                 .1;
             assert_eq!(send.height, 3);
             assert_eq!(send.y, app.field_rects[2].y);
+            assert_eq!(send.x, app.field_rects[2].right());
+            assert_eq!(send.right(), width);
             assert_eq!(app.field_rects[2].height, 3);
             std::fs::write(
                 format!("target/ui-review/workbench-{width}x{height}.txt"),
                 screen,
             )
             .unwrap();
+            app.dirty = true;
+            app.status = "Saved workspace.json".into();
+            terminal.draw(|f| app.draw(f)).unwrap();
+            let screen = snapshot(&terminal);
+            assert_eq!(
+                screen.lines().nth(usize::from(height - 4)).unwrap().trim(),
+                "Unsaved"
+            );
+            assert!(!screen.contains("Saved workspace.json"));
+            assert_eq!(screen.matches("Unsaved").count(), 1);
+            app.dirty = false;
+            app.status.clear();
             app.open_dialog(DialogKind::Environment);
             terminal.draw(|f| app.draw(f)).unwrap();
             assert!(snapshot(&terminal).contains("Apply & save"));
             assert_eq!(app.dialog_buttons[0].height, 3);
             assert!(app.dialog_buttons[0].y >= app.dialog_rect.bottom());
+            assert!(app.dialog_buttons[0].bottom() <= height - 3);
+            for rect in &app.dialog_buttons {
+                assert_centered_label(terminal.backend().buffer(), rect.inner(Margin::new(1, 1)));
+            }
             std::fs::write(
                 format!("target/ui-review/environment-{width}x{height}.txt"),
                 snapshot(&terminal),
@@ -1757,6 +1852,78 @@ mod tests {
             .unwrap();
             key(&mut app, KeyCode::Esc);
         }
+    }
+    #[test]
+    fn workbench_only_reserves_rows_for_visible_status() {
+        let mut app = sample();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(72, 26)).unwrap();
+        for (status, rows) in [
+            ("", 0),
+            ("Request cancelled", 1),
+            ("Save failed\nPermission denied", 2),
+            (
+                "Save failed: The workspace file could not be written to the selected directory",
+                2,
+            ),
+        ] {
+            app.status = status.into();
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            assert_eq!(app.list_rect.bottom(), 23 - rows);
+            assert_eq!(app.response_rect.bottom(), 23 - rows);
+        }
+    }
+    #[test]
+    fn collection_button_shows_project_name_in_tree_and_history() {
+        let mut app = sample();
+        app.workspace.name = "世界世界世界世界世界世界".into();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(72, 26)).unwrap();
+        key(&mut app, KeyCode::F(8));
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let project_label_is_visible = |terminal: &Terminal<ratatui::backend::TestBackend>| {
+            snapshot(terminal)
+                .lines()
+                .nth(1)
+                .unwrap()
+                .replace(' ', "")
+                .contains("世界世界世…")
+        };
+        assert!(project_label_is_visible(&terminal));
+        let collection_button = app
+            .hits
+            .iter()
+            .find(|(action, _)| matches!(action, Action::Collections))
+            .unwrap()
+            .1;
+        let history_button = app
+            .hits
+            .iter()
+            .find(|(action, _)| matches!(action, Action::History))
+            .unwrap()
+            .1;
+        assert_eq!(history_button.x, collection_button.right());
+        let assert_active_border =
+            |terminal: &Terminal<ratatui::backend::TestBackend>, active: Rect, inactive: Rect| {
+                let buffer = terminal.backend().buffer();
+                for (x, y) in [
+                    (active.x, active.y),
+                    (active.right() - 1, active.bottom() - 1),
+                ] {
+                    assert_eq!(buffer[(x, y)].fg, ACCENT);
+                }
+                assert_ne!(buffer[(inactive.x, inactive.y)].fg, ACCENT);
+                assert_eq!(
+                    buffer[(collection_button.right() - 1, collection_button.y)].symbol(),
+                    "┐"
+                );
+                assert_eq!(buffer[(history_button.x, history_button.y)].symbol(), "┌");
+            };
+        assert_active_border(&terminal, history_button, collection_button);
+        click_at(&mut app, collection_button);
+        assert!(!app.history_mode);
+        key(&mut app, KeyCode::Up);
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert!(project_label_is_visible(&terminal));
+        assert_active_border(&terminal, collection_button, history_button);
     }
     #[test]
     fn tree_expands_collapses_and_preserves_drafts_when_navigating() {
@@ -1831,7 +1998,7 @@ mod tests {
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
         let list = app.list_rect;
-        click_at(&mut app, Rect::new(list.x, list.y + 1, list.width, 1));
+        click_at(&mut app, Rect::new(list.x, list.y + 2, list.width, 1));
         assert_eq!(app.current, 0);
         app.mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),

@@ -196,7 +196,9 @@ impl Launcher {
         if ctrl && key.code == KeyCode::Char('c') {
             if let Some(editor) = self.editor() {
                 let content = copied(editor);
-                self.clipboard.copy(content);
+                if let Some(status) = self.clipboard.copy(content) {
+                    self.status = status.into();
+                }
             }
             return;
         }
@@ -283,7 +285,6 @@ impl Launcher {
         }
     }
     pub fn draw(&mut self, frame: &mut Frame) {
-        background(frame);
         self.tabs.clear();
         self.fields.clear();
         self.action = Rect::default();
@@ -297,17 +298,13 @@ impl Launcher {
             return;
         }
         let regions = Layout::vertical([
-            Constraint::Length(3),
-            Constraint::Min(17),
+            Constraint::Length(19),
+            Constraint::Min(0),
             Constraint::Length(2),
             Constraint::Length(2),
         ])
         .split(area);
-        frame.render_widget(
-            Paragraph::new(" postrust / HTTP workbench").style(Style::default().fg(ACCENT).bold()),
-            regions[0],
-        );
-        let outer = centered(regions[1], 88.min(area.width - 4), 19);
+        let outer = centered(regions[0], 88.min(area.width - 4), regions[0].height);
         frame.render_widget(panel(" Enter a workspace ", true), outer);
         let sections = Layout::vertical([
             Constraint::Length(3),
@@ -457,11 +454,17 @@ mod tests {
         for (width, height) in [(72, 26), (80, 26), (120, 40)] {
             let mut terminal =
                 Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
-            terminal.draw(|frame| reloaded.draw(frame)).unwrap();
-            assert_eq!(reloaded.action.height, 3);
-            for rect in &reloaded.tabs {
-                assert_eq!(rect.height, 3);
-                assert!(rect.width >= 18);
+            for mode in 0..3 {
+                reloaded.mode = mode;
+                terminal.draw(|frame| reloaded.draw(frame)).unwrap();
+                let buffer = terminal.backend().buffer();
+                assert_eq!(reloaded.action.height, 3);
+                assert_centered_label(buffer, reloaded.action.inner(Margin::new(1, 1)));
+                for rect in &reloaded.tabs {
+                    assert_eq!(rect.height, 3);
+                    assert!(rect.width >= 18);
+                    assert_centered_label(buffer, rect.inner(Margin::new(1, 1)));
+                }
             }
         }
         fs::remove_dir_all(root).unwrap();

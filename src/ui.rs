@@ -1,8 +1,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as M};
 use ratatui::{prelude::*, widgets::*};
 use ratatui_textarea::{CursorMove, TextArea};
+use std::borrow::Cow;
 pub const ACCENT: Color = Color::Rgb(96, 215, 174);
-pub const BG: Color = Color::Rgb(18, 23, 32);
 pub const MUTED: Color = Color::Rgb(140, 155, 175);
 pub fn panel(title: impl Into<String>, active: bool) -> Block<'static> {
     Block::bordered()
@@ -15,25 +15,47 @@ pub fn panel(title: impl Into<String>, active: bool) -> Block<'static> {
 }
 pub fn text(value: &str) -> TextArea<'static> {
     let mut field = TextArea::from(value.split('\n').map(str::to_owned).collect::<Vec<_>>());
-    field.set_style(Style::default().fg(Color::White).bg(BG));
     field.set_cursor_line_style(Style::default());
-    field.set_selection_style(Style::default().bg(Color::Rgb(40, 87, 78)));
+    field.set_selection_style(Style::default().fg(Color::White).bg(Color::Rgb(40, 87, 78)));
     field
 }
 pub fn value(field: &TextArea<'_>) -> String {
     field.lines().join("\n")
 }
 pub fn selected() -> Style {
-    Style::default().fg(BG).bg(ACCENT).bold()
+    Style::default()
+        .fg(Color::Rgb(18, 23, 32))
+        .bg(ACCENT)
+        .bold()
 }
 pub fn button(frame: &mut Frame, label: &str, rect: Rect, active: bool) {
     frame.render_widget(
         Paragraph::new(label)
             .alignment(Alignment::Center)
-            .block(panel("", active))
-            .style(Style::default().bg(BG)),
+            .block(panel("", active)),
         rect,
     );
+}
+pub fn fit_label(label: &str, width: usize) -> Cow<'_, str> {
+    if width == 0 {
+        return Cow::Borrowed("");
+    }
+    let label_span = Span::raw(label);
+    if label_span.width() <= width {
+        return Cow::Borrowed(label);
+    }
+    let mut shortened = String::new();
+    let mut remaining = width - 1;
+    for grapheme in label_span.styled_graphemes(Style::default()) {
+        let width = Span::raw(grapheme.symbol).width();
+        if width > remaining {
+            break;
+        }
+        shortened.push_str(grapheme.symbol);
+        remaining -= width;
+    }
+    shortened.push('…');
+    Cow::Owned(shortened)
 }
 pub fn field(frame: &mut Frame, editor: &mut TextArea<'_>, title: &str, rect: Rect, active: bool) {
     editor.set_block(panel(title, active));
@@ -104,9 +126,16 @@ pub fn centered(area: Rect, width: u16, height: u16) -> Rect {
         h,
     )
 }
-pub fn background(frame: &mut Frame) {
-    frame.render_widget(
-        Block::default().style(Style::default().bg(BG).fg(Color::White)),
-        frame.area(),
-    );
+
+#[cfg(test)]
+pub(crate) fn assert_centered_label(buffer: &Buffer, area: Rect) {
+    let row = area.y + area.height / 2;
+    let label = (area.x..area.right())
+        .map(|column| buffer[(column, row)].symbol())
+        .collect::<String>();
+    let left = label.len() - label.trim_start().len();
+    let right = label.len() - label.trim_end().len();
+    assert!(!label.trim().is_empty(), "Missing label in {area:?}");
+    assert!(left >= 1 && right >= 1, "Label needs padding: {label:?}");
+    assert!(left.abs_diff(right) <= 1, "Label is off-center: {label:?}");
 }

@@ -95,7 +95,7 @@ with tempfile.TemporaryDirectory(prefix="postrust-smoke-") as config:
         raise AssertionError(f"Missing selection text {text!r}")
 
     try:
-        wait_for("Collections")
+        wait_for("Request tree")
         os.write(master, b"\x1b[15~")  # F5
         wait_for("postrust-smoke-ok")
         assert received[0][0] == "/echo?q=hello+world", received
@@ -143,7 +143,7 @@ with tempfile.TemporaryDirectory(prefix="postrust-smoke-") as config:
         os.write(master, b"\x11")
         wait_for("Unsaved changes")
         os.write(master, b"\x1b")  # cancel quit
-        wait_for("Collections")
+        wait_for("Request tree")
         os.write(master, b"\x13\x11")
         process.wait(timeout=5)
         assert process.returncode == 0

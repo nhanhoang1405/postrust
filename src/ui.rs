@@ -4,6 +4,9 @@ use ratatui_textarea::{CursorMove, TextArea};
 use std::borrow::Cow;
 pub const ACCENT: Color = Color::Rgb(96, 215, 174);
 pub const MUTED: Color = Color::Rgb(140, 155, 175);
+pub const DANGER: Color = Color::LightRed;
+pub const CANVAS: Color = Color::Rgb(18, 23, 32);
+pub const HIGHLIGHT: Color = Color::Rgb(230, 190, 100);
 pub fn panel(title: impl Into<String>, active: bool) -> Block<'static> {
     Block::bordered()
         .title(title.into())
@@ -23,10 +26,7 @@ pub fn value(field: &TextArea<'_>) -> String {
     field.lines().join("\n")
 }
 pub fn selected() -> Style {
-    Style::default()
-        .fg(Color::Rgb(18, 23, 32))
-        .bg(ACCENT)
-        .bold()
+    Style::default().fg(CANVAS).bg(ACCENT).bold()
 }
 pub fn button(frame: &mut Frame, label: &str, rect: Rect, active: bool) {
     frame.render_widget(
@@ -57,9 +57,17 @@ pub fn fit_label(label: &str, width: usize) -> Cow<'_, str> {
     shortened.push('…');
     Cow::Owned(shortened)
 }
-pub fn field(frame: &mut Frame, editor: &mut TextArea<'_>, title: &str, rect: Rect, active: bool) {
+/// `show_cursor` keeps the cursor visible while another control has the focus.
+pub fn field(
+    frame: &mut Frame,
+    editor: &mut TextArea<'_>,
+    title: &str,
+    rect: Rect,
+    active: bool,
+    show_cursor: bool,
+) {
     editor.set_block(panel(title, active));
-    editor.set_cursor_style(if active {
+    editor.set_cursor_style(if active || show_cursor {
         Style::default().reversed()
     } else {
         Style::default()

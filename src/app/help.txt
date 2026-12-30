@@ -1,7 +1,7 @@
 WORKSPACES
 F2 / Ctrl+W      Return to the workspace chooser
-F3               Edit this workspace's environment (JSON object)
-Ctrl+S           Save requests, collections, environment and history
+Ctrl+S           Save requests, collections and environments
+                 History and the environment in use save themselves
 
 COLLECTIONS
 Up / Down        Navigate folders and requests
@@ -13,6 +13,7 @@ Delete           Delete selected request or collection (asks first)
 Ctrl+N / Ctrl+D  New / duplicate request in the selected collection
 Collection field Enter / click to move request to another collection
 F8               Switch Collections / History
+                 In History: click or arrows select, Enter restores
 
 REQUESTS
 Tab / Shift+Tab  Tree → Method → URL → Editor → Output
@@ -20,9 +21,13 @@ Alt+1/2/3/4      Params / Headers / Body / Auth
 F4 / Shift+F4    Next / previous request editor tab
 F5 / Ctrl+Enter  Send asynchronously
 Esc              Cancel running request, otherwise focus tree
+
+RESPONSES
 F6               Switch response Body / Headers
+Ctrl+F           Find text; Enter / arrows move between matches
 Arrows / PgUp/Dn Scroll response (Ctrl/Alt+arrows: faster)
 Home / End       First / last response line
+Each request keeps its own response until you leave the workspace.
 
 CLIPBOARD
 Ctrl+C / Ctrl+V  Copy / paste in text fields
@@ -32,10 +37,15 @@ Ctrl+Z / Ctrl+Y  Undo / redo (replacement uses two steps)
 Mouse            Click controls and text; drag text to select
 Wheel            Scroll panel under pointer; Shift scrolls sideways
 
-ENVIRONMENT
-Each workspace owns one variable map. There is no profile switch.
+ENVIRONMENTS
+F9               Choose the environment that requests use
+F3               Edit variables and environments
+Team             Saved in the workspace file, visible to teammates
+Private          Saved only on this machine; wins over Team
+All environments Used unless the chosen environment has its own value
+Ctrl+P in F3     Protect: ask before POST, PUT, PATCH and DELETE
 {{variable}} works in URL, params, headers, body and bearer auth.
-Workspace values override process environment variables.
+Process environment variables are used for names not defined here.
 Undefined variables prevent sending. Tokens are masked in Auth.
 
 HTTP
@@ -43,9 +53,9 @@ Headers: Name: value; params: key=value (one per line).
 Blank lines and # comments are ignored in headers/params.
 New requests use accept: */* and Content-Type: application/json.
 HTTP errors and redirects remain inspectable. Timeout: 30 seconds.
-Response preview is capped at 2 MiB; JSON is pretty printed.
+Response preview is capped at 2 MiB. JSON is indented, never changed.
 History retains 50 attempts, without persisted response bodies.
 
 Ctrl+Q quits. Unsaved edits prompt Save / Discard / Cancel.
-Workspace files can contain credentials in plain text (Unix: 0600).
+Private files hold credentials in plain text (Unix: 0600).
 F1 / Esc closes help.

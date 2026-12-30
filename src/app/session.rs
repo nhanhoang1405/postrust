@@ -29,6 +29,16 @@ pub(super) struct Slot {
 }
 /// Responses can hold megabytes each, so only the most recent ones are kept.
 pub(super) const KEPT_RESPONSES: usize = 20;
+impl Session {
+    /// Shows text that was changed outside the editors. Unchanged fields keep their undo history.
+    pub(super) fn refresh(&mut self, request: &Request) {
+        for (field, new) in self.fields.iter_mut().zip(editors(request)) {
+            if value(field) != value(&new) {
+                *field = new;
+            }
+        }
+    }
+}
 impl App {
     pub(super) fn tick(&mut self) -> u64 {
         self.ticks += 1;

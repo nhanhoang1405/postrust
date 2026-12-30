@@ -1,7 +1,4 @@
-use crate::{
-    json,
-    model::{Environment, Request},
-};
+use crate::{json, model::Request, variables::Lookup};
 use anyhow::{Context, Result, bail};
 use reqwest::{
     Client, Method,
@@ -33,9 +30,9 @@ pub struct Prepared {
     pub request: reqwest::Request,
     pub note: Option<&'static str>,
 }
-pub fn build(client: &Client, request: &Request, env: &Environment) -> Result<Prepared> {
+pub fn build(client: &Client, request: &Request, lookup: &Lookup) -> Result<Prepared> {
     let method = Method::from_bytes(request.method.as_bytes())?;
-    let mut url = reqwest::Url::parse(&env.resolve(&request.url)?)
+    let mut url = reqwest::Url::parse(&lookup.resolve(&request.url)?)
         .context("Enter an absolute HTTP(S) URL")?;
     if !matches!(url.scheme(), "http" | "https") {
         bail!("Only HTTP and HTTPS URLs are supported");
@@ -50,7 +47,7 @@ pub fn build(client: &Client, request: &Request, env: &Environment) -> Result<Pr
             .split_once('=')
             .context("Query parameters use one key=value per line")?;
         url.query_pairs_mut()
-            .append_pair(&env.resolve(key.trim())?, &env.resolve(value)?);
+            .append_pair(&lookup.resolve(key.trim())?, &lookup.resolve(value)?);
     }
     let mut headers = HeaderMap::new();
     for line in request
@@ -63,19 +60,20 @@ pub fn build(client: &Client, request: &Request, env: &Environment) -> Result<Pr
             .split_once(':')
             .context("Headers use one Name: value per line")?;
         headers.append(
-            HeaderName::from_bytes(env.resolve(key.trim())?.as_bytes())
+            HeaderName::from_bytes(lookup.resolve(key.trim())?.as_bytes())
                 .context("Invalid header name")?,
-            HeaderValue::from_str(&env.resolve(value.trim())?).context("Invalid header value")?,
+            HeaderValue::from_str(&lookup.resolve(value.trim())?)
+                .context("Invalid header value")?,
         );
     }
     let mut builder = client.request(method, url).headers(headers);
     if !request.body.is_empty() {
-        builder = builder.body(env.resolve(&request.body)?);
+        builder = builder.body(lookup.resolve(&request.body)?);
     }
     let mut built = builder.build().context("Cannot build request")?;
     let mut note = None;
     if !request.bearer.trim().is_empty() {
-        let token = env.resolve(request.bearer.trim())?;
+        let token = lookup.resolve(request.bearer.trim())?;
         let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
             .context("The Auth token contains characters that headers do not allow")?;
         value.set_sensitive(true);
@@ -133,6 +131,9 @@ pub async fn execute(client: Client, request: reqwest::Request) -> Result<Respon
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn local() -> Lookup {
+        Lookup::of(&[("base_url", "http://localhost:8000")])
+    }
     async fn read_headers(socket: &mut tokio::net::TcpStream) -> String {
         use tokio::io::AsyncReadExt;
         let mut headers = Vec::new();
@@ -146,9 +147,7 @@ mod tests {
     fn new_requests_send_wildcard_accept_and_json_content_type() {
         let request = Request::default();
         let client = client().unwrap();
-        let built = build(&client, &request, &Environment::default())
-            .unwrap()
-            .request;
+        let built = build(&client, &request, &local()).unwrap().request;
         assert_eq!(built.headers()["accept"], "*/*");
         assert_eq!(built.headers()["content-type"], "application/json");
         let saved: Request = serde_json::from_str(r#"{"headers":"Accept: text/plain"}"#).unwrap();
@@ -165,7 +164,7 @@ mod tests {
             bearer: "abc123".into(),
             ..Request::default()
         };
-        let built = build(&client().unwrap(), &request, &Environment::default())
+        let built = build(&client().unwrap(), &request, &local())
             .unwrap()
             .request;
         assert_eq!(built.method(), Method::POST);
@@ -190,7 +189,7 @@ mod tests {
             ..Request::default()
         };
         for expected in [true, true, false] {
-            let built = build(&client, &request, &Environment::default()).unwrap();
+            let built = build(&client, &request, &local()).unwrap();
             let values: Vec<_> = built
                 .request
                 .headers()
@@ -206,7 +205,7 @@ mod tests {
         }
         request.bearer.clear();
         request.headers = "Authorization: Basic abc".into();
-        let built = build(&client, &request, &Environment::default()).unwrap();
+        let built = build(&client, &request, &local()).unwrap();
         assert_eq!(built.request.headers()[AUTHORIZATION], "Basic abc");
         assert!(built.note.is_none());
     }
@@ -217,12 +216,12 @@ mod tests {
             url: "file:///tmp/file".into(),
             ..Request::default()
         };
-        assert!(build(&client, &request, &Environment::default()).is_err());
+        assert!(build(&client, &request, &local()).is_err());
         request.url = "https://{{missing}}".into();
-        assert!(build(&client, &request, &Environment::default()).is_err());
+        assert!(build(&client, &request, &local()).is_err());
         request.url = "http://localhost".into();
         request.headers = "Broken header".into();
-        assert!(build(&client, &request, &Environment::default()).is_err());
+        assert!(build(&client, &request, &local()).is_err());
     }
     #[tokio::test]
     async fn local_http_server_receives_request_and_error_status_is_a_response() {
@@ -243,9 +242,7 @@ mod tests {
         let client = client().unwrap();
         let response = execute(
             client.clone(),
-            build(&client, &request, &Environment::default())
-                .unwrap()
-                .request,
+            build(&client, &request, &local()).unwrap().request,
         )
         .await
         .unwrap();
@@ -286,9 +283,7 @@ mod tests {
         };
         let response = execute(
             client.clone(),
-            build(&client, &request, &Environment::default())
-                .unwrap()
-                .request,
+            build(&client, &request, &local()).unwrap().request,
         )
         .await
         .unwrap();

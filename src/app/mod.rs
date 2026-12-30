@@ -1,9 +1,12 @@
 //! The request workbench: state and the operations behind its controls.
+use crate::variables::{self, Part};
 use crate::{
     clipboard::TextClipboard,
     http::{self, Response},
-    model::{Environment, HistoryEntry, METHODS, Request, Saved, Workspace, WorkspaceFile},
+    model::{HistoryEntry, METHODS, Request, SAFE_METHODS, Workspace},
     output::Output,
+    secrets::{self, Literal},
+    store::{Saved, Store},
     ui::*,
 };
 use anyhow::{Context, Result};
@@ -15,14 +18,19 @@ use ratatui_textarea::TextArea;
 use std::collections::BTreeSet;
 use tokio::task::JoinHandle;
 
+mod credentials;
 mod dialog;
 mod draw;
+mod environments;
+mod find;
 mod input;
 mod session;
 #[cfg(test)]
 mod tests;
 mod tree;
 use dialog::{Dialog, DialogKind};
+use environments::{EnvironmentEditor, Outcome};
+use find::Find;
 use input::Action;
 use session::{Slot, View};
 use tree::Node;
@@ -38,6 +46,7 @@ enum Focus {
     Send,
     Editor,
     Response,
+    Find,
 }
 const FOCUS: [Focus; 5] = [
     Focus::Requests,
@@ -54,7 +63,7 @@ struct Flight {
 }
 pub struct App {
     workspace: Workspace,
-    file: WorkspaceFile,
+    store: Store,
     fields: Vec<TextArea<'static>>,
     view: View,
     slots: Vec<Slot>,
@@ -69,6 +78,9 @@ pub struct App {
     clipboard: TextClipboard,
     status: String,
     dirty: bool,
+    /// Literal credentials the user chose to keep in the workspace file.
+    accepted: BTreeSet<String>,
+    find: Option<Find>,
     quit: bool,
     leave: bool,
     history_mode: bool,
@@ -88,10 +100,11 @@ pub struct App {
     dragging: bool,
 }
 impl App {
-    pub fn new(workspace: Workspace, file: WorkspaceFile) -> Result<Self> {
+    pub fn new(workspace: Workspace, store: Store) -> Result<Self> {
+        let notice = store.notice();
         let mut app = Self {
             workspace,
-            file,
+            store,
             fields: vec![],
             view: View::default(),
             slots: vec![],
@@ -104,8 +117,10 @@ impl App {
             flight: None,
             client: http::client()?,
             clipboard: TextClipboard::default(),
-            status: String::new(),
-            dirty: false,
+            status: notice.unwrap_or_default().into(),
+            dirty: notice.is_some(),
+            accepted: BTreeSet::new(),
+            find: None,
             quit: false,
             leave: false,
             history_mode: false,
@@ -168,17 +183,24 @@ impl App {
             _ => None,
         }
     }
-    /// Saves, then leaves if `leaving` says so. When the file changed on disk this
-    /// opens a dialog instead, which continues from here.
+    /// Saves, then leaves if `leaving` says so. Credentials in requests or a file
+    /// changed by somebody else open a dialog instead, which continues from here.
     fn save(&mut self, leaving: Option<bool>) -> Result<()> {
-        self.write(leaving, false)
+        self.sync();
+        let found = self.literal_credentials();
+        if found.is_empty() {
+            return self.write(leaving, false);
+        }
+        self.status = "Not saved: requests contain credentials".into();
+        self.open_dialog(DialogKind::Secrets { leaving, found });
+        Ok(())
     }
     fn write(&mut self, leaving: Option<bool>, overwrite: bool) -> Result<()> {
         self.sync();
-        match self.file.save(&self.workspace, overwrite) {
+        match self.store.save(&mut self.workspace, overwrite) {
             Ok(Saved::Written) => {
                 self.dirty = false;
-                self.status = format!("Saved {}", self.file.path().display());
+                self.status = format!("Saved {}", self.store.path().display());
                 if let Some(picker) = leaving {
                     self.finish_leave(picker);
                 }
@@ -198,11 +220,13 @@ impl App {
     }
     /// Drops everything unsaved and shows the file as it is on disk.
     fn reload(&mut self) -> Result<()> {
-        let (workspace, file) = WorkspaceFile::open(self.file.path())?;
+        let (workspace, store) = self.store.reopen()?;
         let open = self.has_request().then(|| self.draft());
         let clipboard = std::mem::take(&mut self.clipboard);
-        *self = Self::new(workspace, file)?;
+        let accepted = std::mem::take(&mut self.accepted);
+        *self = Self::new(workspace, store)?;
         self.clipboard = clipboard;
+        self.accepted = accepted;
         if let Some(open) = open
             && let Some(index) = self
                 .workspace
@@ -243,7 +267,7 @@ impl App {
         self.dirty = true;
     }
     fn restore_history(&mut self) {
-        if let Some(entry) = self.workspace.history.get(self.history_selected) {
+        if let Some(entry) = self.store.private().history.get(self.history_selected) {
             let request = entry.request.clone();
             if !self.workspace.collections.contains(&request.collection) {
                 self.workspace.collections.push(request.collection.clone());
@@ -265,7 +289,35 @@ impl App {
             return;
         }
         let request = self.draft();
-        match http::build(&self.client, &request, &self.workspace.environment) {
+        let (_, protected) = self.environment_name();
+        if protected && !SAFE_METHODS.contains(&request.method.as_str()) {
+            let target = format!("{} {}", request.method, self.visible_url(&request.url));
+            self.open_dialog(DialogKind::ConfirmSend(target));
+            return;
+        }
+        self.transmit();
+    }
+    /// The URL with committed variables filled in and private ones left as names.
+    fn visible_url(&self, url: &str) -> String {
+        let lookup = self.workspace.lookup(self.store.private());
+        let Ok(parts) = variables::parts(url) else {
+            return url.into();
+        };
+        parts
+            .iter()
+            .map(|part| match part {
+                Part::Text(text) => text.to_string(),
+                Part::Variable(name) => match lookup.get(name) {
+                    Some(found) if !found.private => found.value,
+                    _ => format!("{{{{{name}}}}}"),
+                },
+            })
+            .collect()
+    }
+    fn transmit(&mut self) {
+        let request = self.draft();
+        let lookup = self.workspace.lookup(self.store.private());
+        match http::build(&self.client, &request, &lookup) {
             Ok(built) => {
                 self.view = View {
                     label: format!("{} {}", request.method, request.name),
@@ -329,15 +381,13 @@ impl App {
         } else {
             format!("{}: {outcome}", flight.request.name)
         };
-        self.workspace.history.insert(
-            0,
-            HistoryEntry {
-                request: flight.request,
-                outcome,
-            },
-        );
-        self.workspace.history.truncate(50);
-        self.dirty = true;
+        let entry = HistoryEntry {
+            request: flight.request,
+            outcome,
+        };
+        if let Err(error) = self.store.update_private(|private| private.remember(entry)) {
+            self.status = format!("{} · History not saved: {error:#}", self.status);
+        }
     }
 }
 impl Drop for App {

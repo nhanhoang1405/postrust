@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    name: Build and publish the Linux binary
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TAG: ${{ github.ref_name }}
+      # Debian 11 has glibc 2.31, so the binary also runs on older distributions.
+      BUILD_IMAGE: rust:1.88-bullseye
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that the tag matches the version
+        run: test "$TAG" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+      - name: Test and build
+        run: |
+          docker run --rm --volume "$PWD:/work" --workdir /work \
+            --env CARGO_TERM_COLOR=always --env POSTRUST_CLIPBOARD=internal "$BUILD_IMAGE" \
+            sh -ec 'cargo test --locked; cargo build --release --locked; strip --output-file postrust target/release/postrust'
+      - name: Package
+        run: |
+          name="postrust-$TAG-x86_64-linux"
+          mkdir "$name"
+          cp postrust README.md CHANGELOG.md LICENSE "$name/"
+          "$name/postrust" --version
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" "postrust-$TAG-x86_64-linux.tar.gz" "postrust-$TAG-x86_64-linux.tar.gz.sha256" \
+            --verify-tag --title "postrust $TAG" \
+            --notes "See [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/CHANGELOG.md)."

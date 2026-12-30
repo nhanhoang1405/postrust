@@ -1,4 +1,4 @@
-use super::{session::KEPT_RESPONSES, *};
+use super::{environments::Part, session::KEPT_RESPONSES, *};
 fn sample() -> App {
     App::new(
         Workspace {
@@ -24,7 +24,7 @@ fn sample() -> App {
             ],
             ..Workspace::default()
         },
-        WorkspaceFile::unsaved("/unused/workspace.json"),
+        Store::unsaved("/unused/workspace.json"),
     )
     .unwrap()
 }
@@ -93,6 +93,7 @@ fn rendered_controls_fit_and_remain_aligned_at_supported_terminal_sizes() {
             "Send F5",
             "Response body",
             "Response headers",
+            "Env F9",
         ] {
             assert!(
                 screen.contains(label),
@@ -146,6 +147,7 @@ fn rendered_controls_fit_and_remain_aligned_at_supported_terminal_sizes() {
                 Action::RequestTab(_) | Action::ResponseTab(_) => {
                     assert_centered_label(buffer, *rect);
                 }
+                Action::PickEnvironment => assert_eq!((rect.y, rect.right()), (0, width)),
                 Action::Focus(_) => {}
             }
         }
@@ -191,14 +193,34 @@ fn rendered_controls_fit_and_remain_aligned_at_supported_terminal_sizes() {
         assert_eq!(screen.matches("Unsaved").count(), 1);
         app.dirty = false;
         app.status.clear();
-        app.open_dialog(DialogKind::Environment);
+        app.open_environments();
         terminal.draw(|f| app.draw(f)).unwrap();
-        assert!(snapshot(&terminal).contains("Apply & save"));
-        assert_eq!(app.dialog_buttons[0].height, 3);
-        assert!(app.dialog_buttons[0].y >= app.dialog_rect.bottom());
-        assert!(app.dialog_buttons[0].bottom() <= height - 3);
-        for rect in &app.dialog_buttons {
+        let screen = snapshot(&terminal);
+        for label in [
+            "All environments",
+            "Local",
+            "Team · saved in the workspace",
+            "Private · only this machine",
+            "+ Env ^G",
+            "Rename F7",
+            "Delete",
+            "Protect ^P",
+            "Apply & save",
+            "Cancel",
+        ] {
+            assert!(
+                screen.contains(label),
+                "Missing {label} at {width}x{height}:\n{screen}"
+            );
+        }
+        let rects = environment_editor(&mut app).hitboxes();
+        for (i, rect) in rects.iter().enumerate() {
+            assert_eq!(rect.height, 3);
+            assert!(rect.bottom() <= height - 3 && rect.right() <= width);
             assert_centered_label(terminal.backend().buffer(), rect.inner(Margin::new(1, 1)));
+            for other in rects.iter().skip(i + 1) {
+                assert_eq!(rect.intersection(*other).area(), 0);
+            }
         }
         std::fs::write(
             format!("target/ui-review/environment-{width}x{height}.txt"),
@@ -380,34 +402,231 @@ fn mouse_collection_and_request_controls_match_the_rendered_tree() {
     click_at(&mut app, apply);
     assert!(app.workspace.collections.contains(&"Mouse folder".into()));
 }
+/// The open F3 dialog.
+fn environment_editor(app: &mut App) -> &mut EnvironmentEditor {
+    match &mut app.dialog.as_mut().unwrap().kind {
+        DialogKind::Environments(editor) => editor,
+        _ => panic!("The environment dialog is not open"),
+    }
+}
 #[test]
-fn workspace_environment_validates_and_dialog_errors_are_visible() {
+fn invalid_variables_are_explained_in_the_dialog_without_changing_anything() {
     let mut app = sample();
-    key(&mut app, KeyCode::F(3));
-    ctrl(&mut app, 'a');
-    app.paste("invalid");
-    ctrl(&mut app, 's');
-    assert!(app.dialog.is_some());
-    assert!(app.workspace.environment.0.contains_key("base_url"));
-    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 26)).unwrap();
-    terminal.draw(|f| app.draw(f)).unwrap();
-    assert!(snapshot(&terminal).contains("Cannot apply"));
-    key(&mut app, KeyCode::Esc);
+    let before = app.workspace.clone();
+    for (source, message) in [
+        ("invalid", "expected value"),
+        ("{\"a\": {}}", "a: use text"),
+        ("{\"a\": null}", "null only works in Private"),
+        ("{\"{{a}}\": \"x\"}", "Invalid variable name"),
+    ] {
+        key(&mut app, KeyCode::F(3));
+        key(&mut app, KeyCode::Tab);
+        ctrl(&mut app, 'a');
+        app.paste(source);
+        environment_editor(&mut app).focus = Part::Cancel;
+        environment_editor(&mut app).selected = 0;
+        ctrl(&mut app, 's');
+        // The box with the mistake is shown and focused.
+        let editor = environment_editor(&mut app);
+        assert_eq!((editor.selected, editor.focus), (1, Part::Team));
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let screen = snapshot(&terminal);
+        assert!(screen.contains("Local · Team:"), "{screen}");
+        assert!(screen.contains(message), "{screen}");
+        assert_eq!(app.workspace, before);
+        key(&mut app, KeyCode::Esc);
+        assert!(app.dialog.is_none());
+    }
     ctrl(&mut app, 'g');
     app.paste("Accounts");
     key(&mut app, KeyCode::Enter);
-    assert!(
-        app.dialog
-            .as_ref()
-            .unwrap()
-            .error
-            .contains("already exists")
+    let error = &app.dialog.as_ref().unwrap().error;
+    assert!(error.contains("already exists"));
+}
+/// An app whose workspace and private files are in a new directory.
+fn stored(name: &str) -> (App, std::path::PathBuf) {
+    let dir = temporary(name);
+    let mut app = sample();
+    app.store = Store::create(&app.workspace, &dir.join("workspace.json"), &dir).unwrap();
+    (app, dir)
+}
+fn on_disk(app: &App) -> String {
+    std::fs::read_to_string(app.store.path()).unwrap()
+}
+#[test]
+fn environments_are_added_filled_in_switched_and_kept_out_of_the_workspace_file() {
+    let (mut app, dir) = stored("environments");
+    key(&mut app, KeyCode::F(3));
+    ctrl(&mut app, 'g');
+    app.paste("Local");
+    key(&mut app, KeyCode::Enter);
+    assert!(environment_editor(&mut app).selected == 1, "duplicate name");
+    ctrl(&mut app, 'a');
+    app.paste("Staging");
+    key(&mut app, KeyCode::Enter);
+    ctrl(&mut app, 'a');
+    app.paste("{\"base_url\": \"https://staging.example\", \"port\": 1.50, \"debug\": true}");
+    key(&mut app, KeyCode::Tab);
+    ctrl(&mut app, 'a');
+    app.paste("{\"token\": \"SECRET\", \"other\": null}");
+    ctrl(&mut app, 's');
+    assert!(app.dialog.is_none() && !app.dirty, "{}", app.status);
+    let committed = on_disk(&app);
+    assert!(!committed.contains("SECRET"));
+    assert!(committed.contains("\"token\"") && committed.contains("\"other\""));
+    assert_eq!(app.environment_name(), ("Local".into(), false));
+    // F9 switches at once without making the workspace unsaved.
+    key(&mut app, KeyCode::F(9));
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.environment_name().0, "Staging");
+    assert!(!app.dirty);
+    let lookup = app.workspace.lookup(app.store.private());
+    assert_eq!(
+        lookup
+            .resolve("{{base_url}} {{port}} {{debug}} {{token}}")
+            .unwrap(),
+        "https://staging.example 1.50 true SECRET"
     );
+    assert!(lookup.resolve("{{other}}").is_err());
+    let (workspace, store) = app.store.reopen().unwrap();
+    assert_eq!(workspace.active(store.private()).unwrap().name, "Staging");
+    // Renaming keeps the private values and the choice; deleting removes the values.
+    key(&mut app, KeyCode::F(3));
+    key(&mut app, KeyCode::F(7));
+    app.paste("Test");
+    key(&mut app, KeyCode::Enter);
+    ctrl(&mut app, 's');
+    assert_eq!(app.environment_name().0, "Test");
+    assert_eq!(app.store.private().environments["Test"]["token"], "SECRET");
+    assert!(!app.store.private().environments.contains_key("Staging"));
+    key(&mut app, KeyCode::F(3));
+    key(&mut app, KeyCode::Delete);
+    key(&mut app, KeyCode::Delete);
+    assert_eq!(
+        app.workspace.environments.len(),
+        2,
+        "applies only when asked"
+    );
+    ctrl(&mut app, 's');
+    assert_eq!(app.workspace.environments.len(), 1, "the last one stays");
+    assert_eq!(app.environment_name().0, "Local");
+    let private = std::fs::read_to_string(app.store.private_path()).unwrap();
+    assert!(!private.contains("SECRET"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[test]
+fn environment_dialog_works_with_the_mouse() {
+    let mut app = sample();
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    key(&mut app, KeyCode::F(3));
+    terminal.draw(|f| app.draw(f)).unwrap();
+    let protect = environment_editor(&mut app).hitboxes()[3];
+    click_at(&mut app, protect);
+    terminal.draw(|f| app.draw(f)).unwrap();
+    assert!(snapshot(&terminal).contains("Unprotect ^P"));
+    let apply = environment_editor(&mut app).actions[0].1;
+    app.store = Store::unsaved(temporary("mouse").join("workspace.json"));
+    click_at(&mut app, apply);
+    assert!(app.dialog.is_none(), "{}", app.status);
+    assert_eq!(app.environment_name(), ("Local".into(), true));
+    terminal.draw(|f| app.draw(f)).unwrap();
+    assert!(snapshot(&terminal).contains("! Local"));
+}
+#[tokio::test]
+async fn protected_environments_ask_before_requests_that_change_data() {
+    let mut app = sample();
+    app.workspace.environments[0].protected = true;
+    app.workspace.shared.variables.clear();
+    app.fields[2] = text("http://127.0.0.1:1/{{token}}");
+    app.store
+        .update_private(|p| {
+            p.shared.insert("token".into(), "SECRET".into());
+        })
+        .unwrap();
+    app.send();
+    assert!(app.flight.is_some(), "GET does not ask");
+    key(&mut app, KeyCode::Esc);
+    for method in ["POST", "PUT", "PATCH", "DELETE"] {
+        app.method = METHODS.iter().position(|m| *m == method).unwrap();
+        key(&mut app, KeyCode::F(5));
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(72, 26)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let screen = snapshot(&terminal);
+        assert!(screen.contains("Send this to Local?"), "{screen}");
+        assert!(screen.contains(&format!("{method} http://127.0.0.1:1/{{{{token}}}}")));
+        assert!(!screen.contains("SECRET"));
+        // Pressing the send key again, or Enter, must not confirm.
+        key(&mut app, KeyCode::F(5));
+        key(&mut app, KeyCode::Enter);
+        assert!(app.dialog.is_none() && app.flight.is_none());
+    }
+    key(&mut app, KeyCode::F(5));
+    key(&mut app, KeyCode::Char('s'));
+    assert!(app.flight.is_some());
+}
+#[test]
+fn credentials_in_requests_move_to_private_variables_before_saving() {
+    let (mut app, dir) = stored("credentials");
+    app.fields[6] = text("SECRET-1");
+    app.select_request(1);
+    app.fields[4] = text("Authorization: Bearer SECRET-1\nX-Api-Key: SECRET-2");
+    app.fields[5] = text("body");
+    app.focus = Focus::Editor;
+    app.tab = 2;
+    app.paste("edited ");
+    app.dirty = true;
+    ctrl(&mut app, 's');
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(72, 26)).unwrap();
+    terminal.draw(|f| app.draw(f)).unwrap();
+    let screen = snapshot(&terminal);
+    for text in [
+        "List accounts: Auth token",
+        "Header X-Api-Key",
+        "Save anyway",
+    ] {
+        assert!(screen.contains(text), "Missing {text}:\n{screen}");
+    }
+    assert!(!screen.contains("SECRET"));
+    assert!(!on_disk(&app).contains("SECRET"));
+    key(&mut app, KeyCode::Char('m'));
+    assert!(app.dialog.is_none() && !app.dirty, "{}", app.status);
+    assert!(!on_disk(&app).contains("SECRET"));
+    assert_eq!(
+        value(&app.fields[4]),
+        "Authorization: Bearer {{token}}\nX-Api-Key: {{x_api_key}}"
+    );
+    let values = &app.store.private().environments["Local"];
+    assert_eq!(values["token"], "SECRET-1");
+    assert_eq!(values["x_api_key"], "SECRET-2");
+    // Fields without credentials keep their undo history.
+    ctrl(&mut app, 'z');
+    assert_eq!(value(&app.fields[5]), "body");
+    app.select_request(0);
+    assert_eq!(value(&app.fields[6]), "{{token}}");
+    // A different value never takes over an existing name.
+    app.fields[6] = text("SECRET-3");
+    ctrl(&mut app, 's');
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(value(&app.fields[6]), "{{token_2}}");
+    // The user can decide to keep one, and is not asked about it again.
+    app.fields[6] = text("harmless");
+    for _ in 0..2 {
+        ctrl(&mut app, 's');
+        if app.dialog.is_some() {
+            key(&mut app, KeyCode::Char('a'));
+        }
+        assert!(!app.dirty);
+    }
+    assert!(on_disk(&app).contains("harmless"));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 #[test]
 fn workspace_switch_guard_preserves_dialog_drafts_when_cancelled() {
     let mut app = sample();
     key(&mut app, KeyCode::F(3));
+    key(&mut app, KeyCode::Tab);
     ctrl(&mut app, 'a');
     app.paste("{\"token\":\"draft\"}");
     ctrl(&mut app, 'w');
@@ -418,30 +637,113 @@ fn workspace_switch_guard_preserves_dialog_drafts_when_cancelled() {
     ctrl(&mut app, 'w');
     key(&mut app, KeyCode::Esc);
     assert_eq!(
-        value(&app.dialog.as_ref().unwrap().editor),
+        value(environment_editor(&mut app).editor().unwrap()),
         "{\"token\":\"draft\"}"
     );
     assert!(!app.should_leave());
     ctrl(&mut app, 'w');
-    key(&mut app, KeyCode::Tab);
-    key(&mut app, KeyCode::Tab);
+    // Save, Discard, Cancel, and around again in both directions.
+    let focus = |app: &App| app.dialog.as_ref().unwrap().focus;
+    for expected in [2, 3, 1] {
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(focus(&app), expected);
+    }
+    for expected in [3, 2] {
+        app.key(KeyEvent::new(KeyCode::BackTab, M::SHIFT));
+        assert_eq!(focus(&app), expected);
+    }
     key(&mut app, KeyCode::Enter);
     assert!(app.should_leave());
     assert!(!app.should_quit());
+}
+#[test]
+fn saving_while_leaving_applies_an_open_environment_draft_or_explains_why_not() {
+    let (mut app, dir) = stored("leaving");
+    key(&mut app, KeyCode::F(3));
+    key(&mut app, KeyCode::Tab);
+    ctrl(&mut app, 'a');
+    app.paste("broken");
+    ctrl(&mut app, 'w');
+    key(&mut app, KeyCode::Char('s'));
+    assert!(!app.should_leave());
+    ctrl(&mut app, 'a');
+    environment_editor(&mut app).paste("{\"a\":\"1\"}");
+    ctrl(&mut app, 'w');
+    key(&mut app, KeyCode::Char('s'));
+    assert!(app.should_leave(), "{}", app.status);
+    assert!(on_disk(&app).contains("\"a\": \"1\""));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[tokio::test]
+async fn history_saves_itself_and_clicking_it_only_selects() {
+    let (mut app, dir) = stored("history");
+    let url = serve(&["one", "two"]).await;
+    for path in ["/first", "/second"] {
+        app.fields[2] = text(&format!("{url}{path}"));
+        app.dirty = false;
+        app.send();
+        finish(&mut app).await;
+        assert!(!app.dirty, "sending is not an edit");
+    }
+    let (_, store) = app.store.reopen().unwrap();
+    assert_eq!(store.private().history.len(), 2);
+    assert!(!on_disk(&app).contains("/second"));
+    key(&mut app, KeyCode::F(8));
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    terminal.draw(|f| app.draw(f)).unwrap();
+    let list = app.list_rect;
+    click_at(&mut app, Rect::new(list.x, list.y + 2, list.width, 1));
+    assert_eq!(app.history_selected, 1);
+    assert_eq!(app.workspace.requests.len(), 3);
+    assert!(app.status.starts_with("200 OK"));
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.workspace.requests.len(), 4);
+    assert!(value(&app.fields[2]).ends_with("/first"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[test]
+fn find_counts_steps_through_and_follows_the_pane_on_screen() {
+    let mut app = sample();
+    app.view.response.body = "alpha\nbeta Alpha\nend".into();
+    app.view.output.set(&app.view.response.body, "alpha: 1");
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(72, 26)).unwrap();
+    ctrl(&mut app, 'f');
+    assert_eq!(app.focus, Focus::Find);
+    for ch in "alpha".chars() {
+        key(&mut app, KeyCode::Char(ch));
+    }
+    let mut screen = |app: &mut App| {
+        terminal.draw(|f| app.draw(f)).unwrap();
+        snapshot(&terminal)
+    };
+    assert!(screen(&mut app).contains("Find: alpha"));
+    assert!(screen(&mut app).contains("1/2"));
+    key(&mut app, KeyCode::Enter);
+    assert!(screen(&mut app).contains("2/2"));
+    key(&mut app, KeyCode::Up);
+    assert!(screen(&mut app).contains("1/2"));
+    key(&mut app, KeyCode::F(6));
+    assert!(screen(&mut app).contains("1/1"));
+    ctrl(&mut app, 'f');
+    app.paste("zzz");
+    assert!(screen(&mut app).contains("No matches"));
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(app.focus, Focus::Response);
+    assert!(!screen(&mut app).contains("Find:"));
+    assert!(!app.dirty);
 }
 #[test]
 fn saving_when_leaving_does_not_confirm_pending_deletion() {
     let mut app = sample();
     let dir = std::env::temp_dir().join(format!("postrust-leave-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("workspace.json");
-    app.file = WorkspaceFile::unsaved(&path);
+    app.store = Store::unsaved(dir.join("workspace.json"));
     app.tree_selected = 0;
     app.delete();
     ctrl(&mut app, 'w');
     key(&mut app, KeyCode::Char('s'));
     assert!(app.should_leave());
-    let saved = WorkspaceFile::open(&path).unwrap().0;
+    let saved = app.store.reopen().unwrap().0;
     assert_eq!(saved.requests.len(), 3);
     assert!(saved.collections.contains(&"Accounts".into()));
     std::fs::remove_dir_all(dir).unwrap();
@@ -718,18 +1020,16 @@ fn renaming_a_collection_updates_requests_that_are_not_on_screen() {
 }
 #[test]
 fn a_file_changed_on_disk_asks_before_saving() {
-    let dir = temporary("conflict");
-    let path = dir.join("workspace.json");
-    let mut app = sample();
-    app.file = WorkspaceFile::create(&app.workspace, &path).unwrap();
+    let (mut app, dir) = stored("conflict");
+    let path = app.store.path().to_path_buf();
     app.select_request(2);
     let change = |name: &str| {
-        let (mut workspace, mut file) = WorkspaceFile::open(&path).unwrap();
+        let (mut workspace, mut store) = Store::open(&path, &dir).unwrap();
         workspace.add_collection(name).unwrap();
-        file.save(&workspace, false).unwrap();
+        store.save(&mut workspace, false).unwrap();
     };
     let on_disk = |name: &str| {
-        let (workspace, _) = WorkspaceFile::open(&path).unwrap();
+        let (workspace, _) = Store::open(&path, &dir).unwrap();
         workspace.collections.contains(&name.to_string())
     };
     change("Theirs");

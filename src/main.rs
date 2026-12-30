@@ -5,7 +5,10 @@ mod json;
 mod launcher;
 mod model;
 mod output;
+mod secrets;
+mod store;
 mod ui;
+mod variables;
 
 use anyhow::{Context, Result, bail};
 use crossterm::{
@@ -32,7 +35,7 @@ async fn main() -> Result<()> {
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "postrust — terminal HTTP workbench\n\nUsage: postrust [--workspace PATH]\n\nF1 help · F2 workspaces · F3 environment · F5 send · Ctrl+S save · Ctrl+Q quit\nMouse, Tab, arrows, Ctrl+C copy, Ctrl+V paste.\nMinimum terminal: 72 × 26.\nStartup: create or enter a workspace"
+                    "postrust — terminal HTTP workbench\n\nUsage: postrust [--workspace PATH]\n\nF1 help · F2 workspaces · F3 environments · F9 switch environment · F5 send · Ctrl+S save · Ctrl+Q quit\nMouse, Tab, arrows, Ctrl+C copy, Ctrl+V paste.\nMinimum terminal: 72 × 26.\nStartup: create or enter a workspace"
                 );
                 return Ok(());
             }
@@ -51,9 +54,8 @@ async fn main() -> Result<()> {
     let mut launcher = launcher::Launcher::new()?;
     let mut active = if let Some(path) = workspace_path {
         if path.exists() {
-            let (workspace, file) = model::WorkspaceFile::open(&path)?;
-            launcher.remember(file.path().to_path_buf());
-            Some(app::App::new(workspace, file)?)
+            let (workspace, store) = launcher.open(&path)?;
+            Some(app::App::new(workspace, store)?)
         } else {
             launcher.prefill(path);
             None
@@ -103,9 +105,9 @@ async fn main() -> Result<()> {
             launcher.return_to_list();
         }
         if active.is_none()
-            && let Some((workspace, file)) = launcher.take_opened()
+            && let Some((workspace, store)) = launcher.take_opened()
         {
-            active = Some(app::App::new(workspace, file)?);
+            active = Some(app::App::new(workspace, store)?);
         }
     }
     Ok(())

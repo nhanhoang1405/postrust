@@ -5,6 +5,7 @@ use super::*;
 pub(super) enum Action {
     Workspace,
     Environment,
+    PickEnvironment,
     Save,
     Help,
     NewRequest,
@@ -18,6 +19,14 @@ pub(super) enum Action {
     ResponseTab(usize),
 }
 impl App {
+    /// Selects a history entry and says how it went.
+    pub(super) fn select_history(&mut self, index: usize) {
+        let history = &self.store.private().history;
+        self.history_selected = index.min(history.len().saturating_sub(1));
+        if let Some(entry) = history.get(self.history_selected) {
+            self.status = format!("{} · Enter restores", entry.outcome);
+        }
+    }
     pub fn key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(M::CONTROL);
         if ctrl && matches!(key.code, KeyCode::Char('q' | 'w')) {
@@ -38,7 +47,7 @@ impl App {
         match key.code {
             KeyCode::F(1) => self.open_dialog(DialogKind::Help),
             KeyCode::F(2) => self.request_leave(true),
-            KeyCode::F(3) => self.open_dialog(DialogKind::Environment),
+            KeyCode::F(3) => self.open_environments(),
             KeyCode::F(4) => {
                 self.tab = (self.tab
                     + if key.modifiers.contains(M::SHIFT) {
@@ -61,6 +70,8 @@ impl App {
                 self.focus = Focus::Requests;
                 *self.list_state.offset_mut() = 0;
             }
+            KeyCode::F(9) => self.open_dialog(DialogKind::PickEnvironment),
+            KeyCode::Char('f') if ctrl => self.open_find(),
             KeyCode::Char('s') if ctrl => {
                 let _ = self.save(None);
             }
@@ -86,6 +97,13 @@ impl App {
                                 Focus::Method
                             }
                         }
+                        Focus::Find => {
+                            if back {
+                                Focus::Response
+                            } else {
+                                Focus::Requests
+                            }
+                        }
                         _ => {
                             if back {
                                 Focus::Url
@@ -100,6 +118,8 @@ impl App {
                 if let Some(flight) = self.flight.take() {
                     flight.task.abort();
                     self.status = "Request cancelled".into();
+                } else if self.focus == Focus::Find {
+                    self.close_find();
                 } else {
                     self.focus = Focus::Requests;
                 }
@@ -129,11 +149,10 @@ impl App {
             Focus::Requests => {
                 if self.history_mode {
                     if previous {
-                        self.history_selected = self.history_selected.saturating_sub(1);
+                        self.select_history(self.history_selected.saturating_sub(1));
                     }
                     if next {
-                        self.history_selected = (self.history_selected + 1)
-                            .min(self.workspace.history.len().saturating_sub(1));
+                        self.select_history(self.history_selected + 1);
                     }
                     if activate {
                         self.restore_history();
@@ -185,6 +204,7 @@ impl App {
             }
             Focus::Send if activate => self.send(),
             Focus::Response => self.view.output.key(self.response_tab, key),
+            Focus::Find => self.find_key(key),
             _ => {}
         }
     }
@@ -194,7 +214,8 @@ impl App {
     pub(super) fn action(&mut self, action: Action) {
         match action {
             Action::Workspace => self.request_leave(true),
-            Action::Environment => self.open_dialog(DialogKind::Environment),
+            Action::Environment => self.open_environments(),
+            Action::PickEnvironment => self.open_dialog(DialogKind::PickEnvironment),
             Action::Save => {
                 let _ = self.save(None);
             }
@@ -250,9 +271,8 @@ impl App {
                 self.focus = Focus::Requests;
                 let index = self.list_state.offset() + (point.y - self.list_rect.y - 1) as usize;
                 if self.history_mode {
-                    if index < self.workspace.history.len() {
-                        self.history_selected = index;
-                        self.restore_history();
+                    if index < self.store.private().history.len() {
+                        self.select_history(index);
                     }
                 } else {
                     self.choose_tree(index, true);
@@ -275,6 +295,12 @@ impl App {
                 click(&mut self.fields[index], self.field_rects[index], point);
                 self.fields[index].start_selection();
                 self.dragging = true;
+            } else if let (Focus::Find, Some(find)) = (self.focus, &mut self.find) {
+                let column = usize::from(point.x.saturating_sub(find.rect.x));
+                let cursor = find.query.screen_to_data(0, column);
+                find.query.cancel_selection();
+                find.query
+                    .move_cursor(ratatui_textarea::CursorMove::Jump(0, cursor.1 as u16));
             } else if self.focus == Focus::Response {
                 self.dragging =
                     self.view
@@ -307,9 +333,8 @@ impl App {
                 self.scroll_response(rows, cols);
             } else if self.list_rect.contains(point) {
                 if self.history_mode {
-                    self.history_selected = (self.history_selected as i32 + rows)
-                        .clamp(0, self.workspace.history.len().saturating_sub(1) as i32)
-                        as usize;
+                    let index = (self.history_selected as i32 + rows).max(0) as usize;
+                    self.select_history(index);
                 } else {
                     let index = (self.tree_selected as i32 + rows)
                         .clamp(0, self.rows().len().saturating_sub(1) as i32)
@@ -328,14 +353,14 @@ impl App {
     }
     pub fn paste(&mut self, content: &str) {
         if let Some(dialog) = &mut self.dialog {
-            if dialog.kind.edits_text() {
-                let content = if matches!(dialog.kind, DialogKind::Environment) {
-                    content.into()
-                } else {
-                    content.replace(['\r', '\n'], "")
-                };
-                dialog.editor.insert_str(content);
-            }
+            dialog.paste(content);
+            return;
+        }
+        if self.focus == Focus::Find
+            && let Some(find) = &mut self.find
+        {
+            find.query.insert_str(content.replace(['\r', '\n'], ""));
+            self.find_from_cursor();
             return;
         }
         if let Some(index) = self.field_index() {
@@ -353,7 +378,8 @@ impl App {
             copied(&self.fields[index])
         } else if self.focus == Focus::Requests {
             if self.history_mode {
-                self.workspace
+                self.store
+                    .private()
                     .history
                     .get(self.history_selected)
                     .map(|h| h.request.url.clone())
@@ -365,6 +391,8 @@ impl App {
                     None => String::new(),
                 }
             }
+        } else if let (Focus::Find, Some(find)) = (self.focus, &self.find) {
+            copied(&find.query)
         } else {
             self.view.output.copy(self.response_tab)
         };

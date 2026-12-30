@@ -1,4 +1,4 @@
-use crate::ui::{self, copied, text};
+use crate::ui::{self, CANVAS, HIGHLIGHT, copied, text};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as M};
 use ratatui::prelude::*;
 use ratatui_textarea::{CursorMove, TextArea};
@@ -6,11 +6,19 @@ use ratatui_textarea::{CursorMove, TextArea};
 /// Text selection and scrolling without exposing editing commands to responses.
 pub struct Output {
     panes: [TextArea<'static>; 2],
+    searches: [Search; 2],
+}
+/// Every match in a pane, as line and character positions in reading order.
+#[derive(Default)]
+struct Search {
+    query: String,
+    matches: Vec<(usize, usize)>,
 }
 impl Default for Output {
     fn default() -> Self {
         let mut output = Self {
             panes: [text(""), text("")],
+            searches: Default::default(),
         };
         output.set("", "");
         output
@@ -19,6 +27,7 @@ impl Default for Output {
 impl Output {
     pub fn set(&mut self, body: &str, headers: &str) {
         self.panes = [text(body), text(headers)];
+        self.searches = Default::default();
         for pane in &mut self.panes {
             pane.set_placeholder_text("Send a request to inspect its response.");
         }
@@ -75,6 +84,56 @@ impl Output {
             _ => {}
         }
     }
+    /// Highlights plain text, ignoring case. An empty query clears the highlights.
+    pub fn search(&mut self, tab: usize, query: &str) {
+        let (pane, search) = (&mut self.panes[tab], &mut self.searches[tab]);
+        if search.query == query {
+            return;
+        }
+        search.query = query.into();
+        search.matches.clear();
+        let pattern = if query.is_empty() {
+            String::new()
+        } else {
+            format!("(?i){}", regex::escape(query))
+        };
+        pane.set_search_style(Style::default().fg(CANVAS).bg(HIGHLIGHT));
+        // An escaped query can still be too large to compile; it then matches nothing.
+        if pane.set_search_pattern(&pattern).is_err() {
+            let _ = pane.set_search_pattern("");
+        }
+        if let Some(pattern) = pane.search_pattern() {
+            for (row, line) in pane.lines().iter().enumerate() {
+                let mut counted = (0, 0);
+                for found in pattern.find_iter(line) {
+                    let column = counted.1 + line[counted.0..found.start()].chars().count();
+                    counted = (found.start(), column);
+                    search.matches.push((row, column));
+                }
+            }
+        }
+    }
+    /// The number of the match at or before the cursor, and how many there are.
+    pub fn matches(&self, tab: usize) -> (usize, usize) {
+        let cursor = self.panes[tab].cursor();
+        let matches = &self.searches[tab].matches;
+        let position = matches.partition_point(|m| *m <= (cursor.0, cursor.1));
+        (position.max(1).min(matches.len()), matches.len())
+    }
+    /// Moves to the next or previous match, wrapping around.
+    pub fn step(&mut self, tab: usize, back: bool) {
+        self.panes[tab].cancel_selection();
+        if back {
+            self.panes[tab].search_back(false);
+        } else {
+            self.panes[tab].search_forward(false);
+        }
+    }
+    /// Moves to the match at the cursor, or the next one.
+    pub fn settle(&mut self, tab: usize) {
+        self.panes[tab].cancel_selection();
+        self.panes[tab].search_forward(true);
+    }
     pub fn scroll(&mut self, tab: usize, rows: i32, cols: i32) {
         self.panes[tab].scroll((
             rows.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
@@ -96,7 +155,8 @@ impl Output {
         true
     }
     pub fn draw(&mut self, frame: &mut Frame, tab: usize, rect: Rect, title: &str, active: bool) {
-        ui::field(frame, &mut self.panes[tab], title, rect, active);
+        let searching = !self.searches[tab].matches.is_empty();
+        ui::field(frame, &mut self.panes[tab], title, rect, active, searching);
     }
 }
 
@@ -146,6 +206,33 @@ mod tests {
         output.key(1, KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
         output.key(1, KeyEvent::new(KeyCode::End, KeyModifiers::SHIFT));
         assert_eq!(output.copy(1), "x-test: value");
+    }
+    #[test]
+    fn search_ignores_case_counts_matches_and_wraps() {
+        let mut output = Output::default();
+        output.set("Token a.b\n世界 token TOKEN\nend", "x-token: 1");
+        output.search(0, "token");
+        assert_eq!(output.matches(0), (1, 3));
+        output.settle(0);
+        let at = |output: &Output| {
+            let cursor = output.panes[0].cursor();
+            (cursor.0, cursor.1)
+        };
+        for expected in [((1, 3), 2), ((1, 9), 3), ((0, 0), 1)] {
+            output.step(0, false);
+            assert_eq!((at(&output), output.matches(0).0), expected);
+        }
+        output.step(0, true);
+        assert_eq!(output.matches(0), (3, 3));
+        // Queries are plain text, not patterns.
+        output.search(0, "a.b");
+        assert_eq!(output.matches(0).1, 1);
+        output.search(0, "(");
+        assert_eq!(output.matches(0), (0, 0));
+        output.search(1, "token");
+        assert_eq!(output.matches(1).1, 1);
+        output.set("nothing", "");
+        assert_eq!(output.matches(0), (0, 0));
     }
     #[test]
     fn selection_tracks_scrolled_viewport_and_new_response_clears_it() {

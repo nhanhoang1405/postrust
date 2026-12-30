@@ -39,14 +39,17 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 with tempfile.TemporaryDirectory(prefix="postrust-smoke-") as config:
     workspace = Path(config, "workspace.json")
     workspace.write_text(json.dumps({
-        "version": 2,
+        "version": 3, "id": "smoke",
         "name": "HTTP smoke", "collections": ["Smoke"],
         "requests": [{"name": "Echo", "collection": "Smoke", "method": "POST", "url": "{{base_url}}/echo",
                       "params": "q=hello world", "headers": "Content-Type: application/json\nX-Profile: {{profile}}",
                       "body": '{"message":"{{profile}}"}', "bearer": "{{token}}"}],
-        "environment": {"base_url": f"http://127.0.0.1:{server.server_port}", "profile": "local", "token": "smoke-token"},
-        "history": [],
+        "shared": {"variables": {"base_url": f"http://127.0.0.1:{server.server_port}", "profile": "local"}, "private": ["token"]},
+        "environments": [{"name": "Local", "variables": {}}],
     }))
+    private = Path(config, "config/postrust/private/smoke.json")
+    private.parent.mkdir(parents=True)
+    private.write_text(json.dumps({"shared": {"token": "smoke-token"}}))
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
     process = subprocess.Popen(
@@ -125,17 +128,19 @@ with tempfile.TemporaryDirectory(prefix="postrust-smoke-") as config:
         wait_for("headers-ok-3")
         assert received[2][2] == "headers-ok-2", received
         os.write(master,b"\x1b3\x1a\x1a")  # Restore original request body.
-        os.write(master, b"\x1b[13~")  # F3 workspace environment
-        wait_for("Workspace environment")
-        # Replace JSON to exercise real profile editing and Unicode bracketed paste.
-        env = {"base_url": f"http://127.0.0.1:{server.server_port}", "profile": "世界", "token": "smoke-token"}
-        os.write(master, b"\x01\x1b[200~" + json.dumps(env, ensure_ascii=False).encode() + b"\x1b[201~\x13")
+        os.write(master, b"\x1b[13~")  # F3 environments
+        wait_for("Apply & save")
+        # Unicode bracketed paste into the Team box of the active environment.
+        os.write(master, b"\t\x01\x1b[200~" + json.dumps({"profile": "世界"}, ensure_ascii=False).encode() + b"\x1b[201~\x13")
         wait_for("Saved ")
         saved = json.loads(workspace.read_text())
-        assert saved["environment"]["profile"] == "世界"
-        assert len(saved["history"]) == 3
+        assert saved["environments"][0]["variables"]["profile"] == "世界"
         assert saved["requests"][0]["body"] == '{"message":"{{profile}}"}'
+        assert "smoke-token" not in workspace.read_text()
         assert workspace.stat().st_mode & 0o777 == 0o600
+        kept = json.loads(private.read_text())
+        assert kept["shared"]["token"] == "smoke-token"
+        assert len(kept["history"]) == 3
         os.write(master, b"\x1b[19~")  # F8 history
         wait_for("Enter restores")
         os.write(master, b"\r")

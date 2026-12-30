@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.0 — 2026-12-30
+
+Workspaces can now be committed and shared. This changes the file format: older versions cannot open files saved by this one, so upgrade together with everyone who shares a workspace.
+
+- Keep secrets, history and the environment in use in a private file in the config folder. The workspace file lists only the names of private variables.
+- Add named environments that override variables shared by all environments. F9 switches; F3 edits Team and Private values.
+- Protect an environment to be asked before POST, PUT, PATCH and DELETE requests.
+- Warn before saving credentials typed into requests, and move them to private variables.
+- Find text in responses with Ctrl+F.
+- Save history on its own. Sending a request no longer marks the workspace as unsaved.
+- Select history entries with a click and restore them with Enter; a click used to restore at once.
+- Accept numbers, `true` and `false` as variable values.
+- Upgrade older files on the first save, with all variables private and a private backup of the original.
+- Build a Linux binary for each tagged release.
+
 ## 0.1.1 — 2026-12-30
 
 - Show response JSON exactly as the server sent it. Keys were sorted, large numbers rounded and duplicate keys dropped.

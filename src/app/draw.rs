@@ -30,6 +30,7 @@ impl App {
             FIELDS[index],
             rect,
             self.focus == focus,
+            false,
         );
         self.field_rects[index] = rect;
         self.hits.push((Action::Focus(focus), rect));
@@ -124,7 +125,7 @@ impl App {
                 "↑↓ select · ←→ expand",
             ]),
             fit(&[
-                "F4 editor tabs · F6 response tabs · F8 history",
+                "F4 editor tabs · F6 response · ^F find · F8 history",
                 "F6 output · F8 history",
             ]),
             fit(&[
@@ -199,7 +200,8 @@ impl App {
         self.hits
             .push((Action::Focus(Focus::Requests), self.list_rect));
         let items: Vec<_> = if self.history_mode {
-            self.workspace
+            self.store
+                .private()
                 .history
                 .iter()
                 .map(|h| ListItem::new(format!("{} {}", h.request.method, h.request.name)))
@@ -283,12 +285,21 @@ impl App {
             Constraint::Length(response_h),
         ])
         .split(area);
-        let metadata = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
-            .split(parts[0]);
+        let environment_width = if area.width >= 60 { 20 } else { 13 };
+        let [metadata, environment] =
+            Layout::horizontal([Constraint::Fill(1), Constraint::Length(environment_width)])
+                .areas(parts[0]);
+        let metadata = Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)])
+            .split(metadata);
         self.draw_field(frame, 0, metadata[0], Focus::Name);
+        self.draw_environment(frame, environment);
         frame.render_widget(
             Paragraph::new(format!("{} ▸", value(&self.fields[1]))).block(panel(
-                " Collection · move ",
+                if metadata[1].width >= 21 {
+                    " Collection · move "
+                } else {
+                    " Collection "
+                },
                 self.focus == Focus::Collection,
             )),
             metadata[1],
@@ -323,8 +334,18 @@ impl App {
         self.draw_tabs(frame, parts[2], true);
         self.draw_field(frame, self.tab + 3, parts[3], Focus::Editor);
         self.draw_tabs(frame, parts[4], false);
-        self.response_rect = parts[5];
-        self.hits.push((Action::Focus(Focus::Response), parts[5]));
+        let [response_area, find_area] = Layout::vertical([
+            Constraint::Min(3),
+            Constraint::Length(u16::from(self.find.is_some())),
+        ])
+        .areas(parts[5]);
+        self.response_rect = response_area;
+        self.refresh_find();
+        self.hits
+            .push((Action::Focus(Focus::Response), response_area));
+        if self.find.is_some() {
+            self.draw_find(frame, find_area);
+        }
         let response = &self.view.response;
         let title = if !response.status.is_empty() {
             format!(
@@ -344,10 +365,29 @@ impl App {
         self.view.output.draw(
             frame,
             self.response_tab,
-            parts[5],
+            response_area,
             &title,
             self.focus == Focus::Response,
         );
+    }
+    /// The environment that requests use, always visible above Send.
+    fn draw_environment(&mut self, frame: &mut Frame, rect: Rect) {
+        let (name, protected) = self.environment_name();
+        let width = usize::from(rect.width.saturating_sub(2));
+        let label = if protected { format!("! {name}") } else { name };
+        let mut block = panel(" Env F9 ", false);
+        let mut style = Style::default();
+        if protected {
+            style = style.fg(DANGER).bold();
+            block = block.border_style(Style::default().fg(DANGER));
+        }
+        frame.render_widget(
+            Paragraph::new(fit_label(&label, width).into_owned())
+                .style(style)
+                .block(block),
+            rect,
+        );
+        self.hits.push((Action::PickEnvironment, rect));
     }
     pub(super) fn draw_tabs(&mut self, frame: &mut Frame, area: Rect, request: bool) {
         let labels: &[&str] = if request {

@@ -1,6 +1,7 @@
 use crate::{
     clipboard::TextClipboard,
-    model::{self, Workspace, WorkspaceFile},
+    model::Workspace,
+    store::{self, Store},
     ui::*,
 };
 use anyhow::{Context, Result};
@@ -24,7 +25,7 @@ pub struct Launcher {
     clipboard: TextClipboard,
     status: String,
     quit: bool,
-    pending: Option<(Workspace, WorkspaceFile)>,
+    pending: Option<(Workspace, Store)>,
     tabs: Vec<Rect>,
     fields: Vec<(usize, Rect)>,
     action: Rect,
@@ -32,7 +33,7 @@ pub struct Launcher {
 }
 impl Launcher {
     pub fn new() -> Result<Self> {
-        Self::at(model::config_dir()?)
+        Self::at(store::config_dir()?)
     }
     fn at(root: PathBuf) -> Result<Self> {
         let mut launcher = Self {
@@ -59,6 +60,12 @@ impl Launcher {
             launcher.mode = 0;
         }
         Ok(launcher)
+    }
+    /// Opens an existing workspace file directly.
+    pub fn open(&mut self, path: &std::path::Path) -> Result<(Workspace, Store)> {
+        let (workspace, store) = Store::open(path, &self.root)?;
+        self.remember(store.path().to_path_buf());
+        Ok((workspace, store))
     }
     pub fn refresh(&mut self) {
         let mut paths: Vec<PathBuf> = fs::read(self.root.join("recent-workspaces.json"))
@@ -102,7 +109,7 @@ impl Launcher {
     pub fn should_quit(&self) -> bool {
         self.quit
     }
-    pub fn take_opened(&mut self) -> Option<(Workspace, WorkspaceFile)> {
+    pub fn take_opened(&mut self) -> Option<(Workspace, Store)> {
         self.pending.take()
     }
     pub fn remember(&mut self, path: PathBuf) {
@@ -112,7 +119,7 @@ impl Launcher {
         self.names = self.paths.iter().map(|p| workspace_title(p)).collect();
         let result = (|| -> Result<()> {
             fs::create_dir_all(&self.root)?;
-            model::atomic_write(
+            store::atomic_write(
                 &self.root.join("recent-workspaces.json"),
                 &serde_json::to_vec_pretty(&self.paths)?,
             )
@@ -122,7 +129,7 @@ impl Launcher {
         }
     }
     fn activate(&mut self) {
-        let result = (|| -> Result<(Workspace, WorkspaceFile)> {
+        let result = (|| -> Result<(Workspace, Store)> {
             let path = if self.mode == 0 {
                 self.paths
                     .get(self.selected)
@@ -157,16 +164,16 @@ impl Launcher {
                 if workspace.name.is_empty() {
                     anyhow::bail!("Enter a workspace name");
                 }
-                let file = WorkspaceFile::create(&workspace, &path)?;
-                Ok((workspace, file))
+                let store = Store::create(&workspace, &path, &self.root)?;
+                Ok((workspace, store))
             } else {
-                WorkspaceFile::open(&path)
+                Store::open(&path, &self.root)
             }
         })();
         match result {
-            Ok((workspace, file)) => {
-                self.remember(file.path().to_path_buf());
-                self.pending = Some((workspace, file));
+            Ok((workspace, store)) => {
+                self.remember(store.path().to_path_buf());
+                self.pending = Some((workspace, store));
             }
             Err(error) => self.status = format!("Cannot enter workspace: {error:#}"),
         }
@@ -357,6 +364,7 @@ impl Launcher {
                     " Workspace name ",
                     rows[0],
                     self.focus == 1,
+                    false,
                 );
                 field(
                     frame,
@@ -364,6 +372,7 @@ impl Launcher {
                     " File path (blank: automatic) ",
                     rows[1],
                     self.focus == 2,
+                    false,
                 );
                 self.fields = vec![(1, rows[0]), (2, rows[1])];
             } else {
@@ -373,9 +382,10 @@ impl Launcher {
                     " Existing workspace file path ",
                     rows[0],
                     self.focus == 1,
+                    false,
                 );
                 self.fields = vec![(1, rows[0])];
-                frame.render_widget(Paragraph::new("Open a workspace JSON file. Each workspace keeps its own collections, requests and environment.").wrap(Wrap{trim:false}).style(Style::default().fg(MUTED)),rows[1]);
+                frame.render_widget(Paragraph::new("Open a workspace JSON file. Each workspace keeps its own collections, requests and environments.").wrap(Wrap{trim:false}).style(Style::default().fg(MUTED)),rows[1]);
             }
         }
         self.action = sections[2];
@@ -434,8 +444,8 @@ mod tests {
         let mut launcher = Launcher::at(root.clone()).unwrap();
         launcher.name = text("School API");
         launcher.activate();
-        let (workspace, file) = launcher.take_opened().unwrap();
-        let path = file.path().to_path_buf();
+        let (workspace, store) = launcher.take_opened().unwrap();
+        let path = store.path().to_path_buf();
         assert_eq!(workspace.name, "School API");
         assert!(path.is_file());
         launcher.activate();

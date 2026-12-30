@@ -10,7 +10,9 @@ Requires Rust 1.88 or newer and a terminal of at least **72 × 26** cells. **120
 cargo run --release --locked
 ```
 
-Install from GitHub:
+On x86-64 Linux with glibc 2.31 or newer, download the archive of a [tagged release](https://github.com/nhanhoang1405/postrust/releases), check it against its `.sha256` file, and put `postrust` on your `PATH`. No Rust is needed.
+
+Install from GitHub with Rust:
 
 ```sh
 cargo install --git https://github.com/nhanhoang1405/postrust --locked
@@ -24,7 +26,7 @@ cargo install --path . --locked
 postrust
 ```
 
-The current version is **0.1.1**. See [CHANGELOG.md](CHANGELOG.md) for release notes. GitHub installation is available; the crate is not yet published to crates.io.
+The current version is **0.2.0**. See [CHANGELOG.md](CHANGELOG.md) for release notes and [ROADMAP.md](ROADMAP.md) for plans, including what postrust will not do. The crate is not published to crates.io.
 
 ## Workspaces
 
@@ -36,7 +38,7 @@ Startup opens the workspace chooser:
 
 Tab / Shift+Tab moves focus. Click the method tabs or use F2 to cycle them. Creating a workspace never overwrites an existing file. Opening a missing or invalid file shows an error and stays in the chooser.
 
-**F2 Workspaces** or **Ctrl+W** returns to the chooser from the workbench. Unsaved changes prompt Save / Discard / Cancel. Choosing another workspace changes its requests, collections, history, and environment together.
+**F2 Workspaces** or **Ctrl+W** returns to the chooser from the workbench. Unsaved changes prompt Save / Discard / Cancel. Choosing another workspace changes its requests, collections, history, and environments together.
 
 An explicit path can also be supplied:
 
@@ -67,22 +69,55 @@ Dialogs support Tab, Shift+Tab, Enter, Esc, and clickable Apply / Cancel buttons
 
 The request editor includes a request name, a collection selector, method, URL, and Params / Headers / Body / Auth tabs. Alt+1/2/3/4 selects those tabs directly; F4 / Shift+F4 cycles them. Tab in the workbench visits only Collections, Method, URL, the active request editor, and Output; action buttons, name and collection fields remain clickable. Switching requests preserves drafts and undo history in memory, and each request shows its own last response. The 20 most recent responses are kept until you leave the workspace. Ctrl+S saves all workspace changes.
 
-## Workspace environment
+## Environments
 
-Each workspace owns **one environment**, which is loaded automatically when entering it. **F3 Environment** opens that workspace's variable map as JSON:
+Requests use `{{variable}}` for anything that differs between machines or servers. A workspace has one set of variables for **All environments**, and named environments such as Local or Staging that override only what differs.
+
+The environment in use is shown above Send. **F9** or a click on it switches, which takes effect at once and is remembered on this machine only.
+
+**F3 Environment** edits them. Each entry has two boxes with a JSON object:
+
+| Box | Saved in | Seen by teammates |
+| --- | --- | --- |
+| **Team** | The workspace file | Yes |
+| **Private** | Your config folder | Only the names, never the values |
 
 ```json
 {
   "base_url": "http://localhost:8000",
-  "token": "development-token"
+  "page_size": 20
 }
 ```
 
-Click **Apply & save** or press Ctrl+S to validate, apply, and save. Esc / Cancel discards the dialog draft. Each new workspace starts with `base_url` set to `http://localhost:8000`.
+A teammate who opens the workspace sees `"token": null` in Private for each value they still have to fill in. Values can be text, numbers, `true` or `false`.
 
-`{{variable}}` works in URLs, query parameters, headers, bodies, and bearer auth. Workspace values override process environment variables. For example, launch with `API_TOKEN=... postrust`, then use `{{API_TOKEN}}` in Auth. Undefined variables prevent sending and show an error. Substitution is one pass; braces inside a variable's value stay literal.
+| Control in F3 | Action |
+| --- | --- |
+| Up / Down, click | Choose All environments or one environment |
+| Tab / Shift+Tab | List → Team → Private → Apply & save → Cancel |
+| Ctrl+G / F7 / Delete | Add / rename / delete an environment |
+| Ctrl+P | Protect or unprotect the environment |
+| Ctrl+S / Esc | Apply and save / discard the changes |
 
-Older workspace files load their previously active environment as the workspace environment. The first save writes the new format and preserves the original file, including all old profiles, beside it as `*.v1-backup.json`.
+A **protected** environment is shown in red with `!`. Sending POST, PUT, PATCH or DELETE requests to it asks first, and Cancel is the default button.
+
+A variable is looked up in this order: the environment in use (Private, then Team), All environments (Private, then Team), and the process environment. For example, launch with `API_TOKEN=... postrust`, then use `{{API_TOKEN}}` in Auth. Undefined variables prevent sending and show an error. Substitution is one pass; braces inside a variable's value stay literal. Variables work in URLs, query parameters, headers, bodies, and bearer auth.
+
+## Sharing a workspace
+
+The workspace file holds requests, collections, Team variables and the names of Private variables. It can be committed to git: create or move it into the repository, then open it with `postrust --workspace ./api.json`.
+
+Private variables, history and the environment in use are stored in `private/<id>.json` in the config folder, where `<id>` is the `id` in the workspace file. Every checkout of the same workspace on one machine shares them. To give a copied workspace its own private data, delete the `id` line from the copy.
+
+Saving checks requests for credentials that were typed in directly: the Auth token, passwords in URLs, and headers or parameters with names such as `Authorization`, `Cookie` or `api_key`. **Move to Private** replaces each one with a private variable of the environment in use. **Save anyway** keeps them and does not ask again until you leave the workspace. Request bodies and Team variables are not checked.
+
+If a teammate's change arrives while the workspace is open, for example through `git pull`, saving asks whether to **Reload** the file and lose your unsaved changes, **Overwrite** it, or cancel. postrust does not merge; use git for that.
+
+### Files from older versions
+
+Files from 0.1 open normally, and nothing changes until you save. Every variable becomes Private first, so nothing leaks; move the harmless ones to Team in F3. Profiles from the earliest format become environments again. The original file is kept as `private/<id>.v1-backup.json` or `.v2-backup.json` in the config folder, because it can contain credentials.
+
+Older versions of postrust cannot open the new format, so upgrade together with everyone who shares the workspace. If the old file was ever committed, its credentials remain in the git history and should be replaced.
 
 ## HTTP requests
 
@@ -95,7 +130,9 @@ Click Method or use arrows while it is focused to choose GET, POST, PUT, PATCH, 
 
 **F5 / Send F5** sends asynchronously. The UI stays responsive; Esc cancels an in-flight request. Responses show status, duration, size, indented JSON or text, and a separate Headers tab. Indentation never changes the data: key order, numbers and duplicate keys appear exactly as the server sent them. HTTP errors such as 400/500 and redirects remain inspectable. Redirects are not automatically followed. Requests time out after 30 seconds with a 10-second connection timeout. TLS certificate verification is enabled.
 
-Responses retain up to **2 MiB** after decompression and label truncated previews. Non-UTF-8 text uses replacement characters. The response viewer supports vertical and horizontal scrolling. **History** / F8 shows the last 50 completed attempts, including network failures. Enter or click restores an attempt as a new request. Response bodies are not persisted in history.
+Responses retain up to **2 MiB** after decompression and label truncated previews. Non-UTF-8 text uses replacement characters. The response viewer supports vertical and horizontal scrolling. **Ctrl+F** finds plain text in the body or headers on screen, ignoring case; Enter or Down goes to the next match, Shift+Enter or Up to the previous one. It searches the 2 MiB preview.
+
+**History** / F8 shows the last 50 completed attempts, including network failures. A click or the arrows select an attempt and show its result; Enter restores it as a new request. History saves itself, and response bodies are not kept in it.
 
 ## Keyboard and mouse
 
@@ -104,11 +141,13 @@ Responses retain up to **2 MiB** after decompression and label truncated preview
 | Tab / Shift+Tab | Collections → Method → URL → Request editor → Output, or reverse |
 | Enter / Space | Activate focused controls |
 | F2 / Ctrl+W | Workspace chooser |
-| F3 | Edit this workspace's environment |
+| F3 | Edit environments and variables |
+| F9 | Choose the environment in use |
 | Alt+1 / Alt+2 / Alt+3 / Alt+4 | Params / Headers / Body / Auth; focus its editor |
 | F4 / Shift+F4 | Next / previous request editor tab |
 | F5 / Ctrl+Enter | Send request |
 | F6 | Switch response body / headers |
+| Ctrl+F | Find in the response |
 | F7 | Rename selected collection |
 | F8 | Switch Collections / History |
 | Ctrl+G | New collection |
@@ -135,9 +174,9 @@ Ctrl+C asks the terminal to write to its host clipboard using OSC 52. The termin
 
 New workspaces with automatic paths are stored under `~/.config/postrust/workspaces/` on Linux, respecting `XDG_CONFIG_HOME`, or the platform config directory elsewhere. The chooser remembers recently opened external paths. The previous `~/.config/postrust/workspace.json` is also discovered.
 
-Ctrl+S saves requests, collections, the environment, and history. Saves use a temporary file and atomic replacement, with Unix mode **0600**. Invalid existing files are preserved. If another program or postrust window changed the file since it was opened, saving asks whether to reload it, overwrite it, or cancel. Workspace files contain plain text, including saved credentials. Process environment values are resolved only when sending, so `{{API_TOKEN}}` stays a placeholder in saved requests.
+Ctrl+S saves requests, collections and environments. History and the environment in use are saved as they change. Saves use a temporary file and atomic replacement, with Unix mode **0600**. Invalid existing files are preserved. Private files are plain text and can contain credentials; they are not encrypted. Process environment values are resolved only when sending, so `{{API_TOKEN}}` stays a placeholder in saved requests.
 
-Postman collection import/export, multipart uploads, cookie management, OAuth flows, scripts/assertions, WebSocket, and binary downloads are not implemented.
+See [ROADMAP.md](ROADMAP.md) for what is planned and what is deliberately left out.
 
 Linux is verified with real terminal smoke tests. Desktop clipboard reads use arboard on Linux, macOS, and Windows. Native builds and terminal behavior on macOS and Windows have not yet been verified.
 
@@ -151,13 +190,14 @@ cargo build --locked
 cargo build --release --locked
 python3 scripts/smoke_tui.py
 python3 scripts/smoke_workspaces.py
+python3 scripts/smoke_sharing.py
 ```
 
 Layout tests render controls at 72×26, 80×26, 100×30, 120×40, and 160×48, checking complete labels, aligned controls, and non-overlapping hit areas. Text screen captures are written to `target/ui-review/` for inspection.
 
-Both smoke tests use real Unix pseudo-terminals and isolated config directories. The HTTP test uses a local server to verify sending, auth, body, params, clipboard, Unicode, history and persistence. The workspace test creates and reopens two workspaces, checks environment isolation, and manages collections and requests through mouse and keyboard events.
+The smoke tests use real Unix pseudo-terminals and isolated config directories, and can run at the same time. The HTTP test uses a local server to verify sending, auth, body, params, clipboard, Unicode, history and persistence. The workspace test creates and reopens two workspaces, checks environment isolation, and manages collections and requests through mouse and keyboard events. The sharing test upgrades a workspace that contains credentials and checks that none of them reach the shared file.
 
-GitHub Actions runs these checks and verifies the declared Rust 1.88 minimum. The package can be verified locally with `cargo package --locked`.
+GitHub Actions runs these checks and verifies the declared Rust 1.88 minimum. Pushing a tag such as `v0.2.0` that matches the version in Cargo.toml builds a Linux binary and publishes a GitHub release. The package can be verified locally with `cargo package --locked`.
 
 ## Code layout
 
@@ -165,10 +205,15 @@ GitHub Actions runs these checks and verifies the declared Rust 1.88 minimum. Th
 - `src/launcher.rs`: workspace creation, opening, discovery and recent list.
 - `src/app/mod.rs`: workbench state, saving, and sending requests.
 - `src/app/session.rs`: editors and responses kept per request.
-- `src/app/tree.rs`, `dialog.rs`, `input.rs`, `draw.rs`: collection tree, modal dialogs, keyboard and mouse routing, and rendering.
+- `src/app/environments.rs`: the F3 dialog.
+- `src/app/credentials.rs`: moving typed credentials to private variables.
+- `src/app/tree.rs`, `dialog.rs`, `find.rs`, `input.rs`, `draw.rs`: collection tree, other dialogs, find bar, keyboard and mouse routing, and rendering.
 - `src/ui.rs`: shared controls, styling, text editing and cursor mapping.
-- `src/output.rs`: read-only response selection, copying and scrolling.
-- `src/model.rs`: workspace storage, collections, environment resolution and migration.
+- `src/output.rs`: read-only response selection, searching, copying and scrolling.
+- `src/model.rs`: the workspace and its collections, requests and environments.
+- `src/store.rs`: workspace and private files, conflict detection and upgrades.
+- `src/variables.rs`: variable lookup and substitution.
+- `src/secrets.rs`: finding credentials typed into requests.
 - `src/http.rs`: request building, transport and response limits.
 - `src/json.rs`: JSON indentation that leaves values untouched.
 - `src/clipboard.rs`: terminal clipboard writes, desktop clipboard reads, and internal fallback.

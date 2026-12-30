@@ -17,6 +17,8 @@ pub(super) enum Action {
     Focus(Focus),
     RequestTab(usize),
     ResponseTab(usize),
+    Find,
+    Curl,
 }
 impl App {
     /// Selects a history entry and says how it went.
@@ -38,7 +40,7 @@ impl App {
             return;
         }
         if key.modifiers.contains(M::ALT)
-            && let KeyCode::Char(digit @ '1'..='4') = key.code
+            && let KeyCode::Char(digit @ '1'..='5') = key.code
         {
             self.tab = (digit as u8 - b'1') as usize;
             self.focus = Focus::Editor;
@@ -49,13 +51,8 @@ impl App {
             KeyCode::F(2) => self.request_leave(true),
             KeyCode::F(3) => self.open_environments(),
             KeyCode::F(4) => {
-                self.tab = (self.tab
-                    + if key.modifiers.contains(M::SHIFT) {
-                        3
-                    } else {
-                        1
-                    })
-                    % 4;
+                let back = key.modifiers.contains(M::SHIFT);
+                self.tab = (self.tab + if back { TABS.len() - 1 } else { 1 }) % TABS.len();
                 self.focus = Focus::Editor;
             }
             KeyCode::F(5) => self.send(),
@@ -72,6 +69,7 @@ impl App {
             }
             KeyCode::F(9) => self.open_dialog(DialogKind::PickEnvironment),
             KeyCode::Char('f') if ctrl => self.open_find(),
+            KeyCode::Char('e') if ctrl => self.copy_as_curl(),
             KeyCode::Char('s') if ctrl => {
                 let _ = self.save(None);
             }
@@ -245,6 +243,8 @@ impl App {
                 self.tab = index;
                 self.focus = Focus::Editor;
             }
+            Action::Find => self.open_find(),
+            Action::Curl => self.copy_as_curl(),
             Action::ResponseTab(index) => {
                 self.response_tab = index;
                 self.focus = Focus::Response;
@@ -361,6 +361,12 @@ impl App {
         {
             find.query.insert_str(content.replace(['\r', '\n'], ""));
             self.find_from_cursor();
+            return;
+        }
+        if curl::is_command(content)
+            && (matches!(self.focus, Focus::Url | Focus::Requests) || !self.has_request())
+        {
+            self.import_curl(content);
             return;
         }
         if let Some(index) = self.field_index() {

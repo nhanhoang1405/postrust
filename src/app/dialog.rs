@@ -18,6 +18,8 @@ pub(super) enum DialogKind {
     },
     /// A request that can change data in a protected environment.
     ConfirmSend(String),
+    /// The command without private values, shown before copying either form.
+    CopyCurl(String),
     Help,
 }
 type Choices = &'static [(&'static str, char)];
@@ -38,6 +40,7 @@ impl DialogKind {
             DialogKind::Conflict(_) => Some(&[("Reload", 'r'), ("Overwrite", 'o')]),
             DialogKind::Secrets { .. } => Some(&[("Move to Private", 'm'), ("Save anyway", 'a')]),
             DialogKind::ConfirmSend(_) => Some(&[("Send", 's')]),
+            DialogKind::CopyCurl(_) => Some(&[("Without secrets", 'n'), ("With secrets", 'w')]),
             _ => None,
         }
     }
@@ -123,7 +126,9 @@ impl App {
             // These choices can lose work or change real data, so Cancel is the default.
             DialogKind::Conflict(_) => dialog.focus = 3,
             DialogKind::ConfirmSend(_) => dialog.focus = 2,
-            DialogKind::Leave(_) | DialogKind::Secrets { .. } => dialog.focus = 1,
+            DialogKind::Leave(_) | DialogKind::Secrets { .. } | DialogKind::CopyCurl(_) => {
+                dialog.focus = 1;
+            }
             _ => {}
         }
         self.dialog = Some(dialog);
@@ -354,6 +359,13 @@ impl App {
                     .extend(found.iter().map(|(_, literal)| literal.value.clone()));
                 self.write(*leaving, false)
             }
+            (DialogKind::CopyCurl(command), 0) => {
+                self.copy_command(command.clone(), "without secrets");
+                Ok(())
+            }
+            (DialogKind::CopyCurl(_), 1) => self
+                .curl_command(true)
+                .map(|command| self.copy_command(command, "with secrets")),
             (DialogKind::ConfirmSend(_), 0) => {
                 self.transmit();
                 Ok(())
@@ -488,6 +500,12 @@ impl App {
                 ));
                 (" Credentials in requests ", lines.join("\n"))
             }
+            DialogKind::CopyCurl(command) => (
+                " Copy as curl ",
+                format!(
+                    "n: Without secrets · w: With secrets · Esc: Cancel\nWithout secrets, set the $names in your shell first:\n\n{command}"
+                ),
+            ),
             DialogKind::ConfirmSend(target) => {
                 let (environment, _) = self.environment_name();
                 (
@@ -513,7 +531,7 @@ impl App {
         let message = self.dialog_message(&dialog.kind);
         let height = match &dialog.kind {
             DialogKind::Help => area.height.saturating_sub(4),
-            DialogKind::Move | DialogKind::PickEnvironment => 18,
+            DialogKind::Move | DialogKind::PickEnvironment | DialogKind::CopyCurl(_) => 18,
             DialogKind::Secrets { found, .. } => 12 + found.len().min(5) as u16,
             _ if message.is_some() => 11,
             _ => 8,

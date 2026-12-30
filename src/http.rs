@@ -15,6 +15,10 @@ pub struct Response {
     pub bytes: usize,
     pub elapsed_ms: u128,
     pub truncated: bool,
+    pub success: bool,
+    pub header_list: Vec<(String, String)>,
+    /// The body as received, up to the preview limit.
+    pub raw: Vec<u8>,
 }
 pub fn client() -> Result<Client> {
     Ok(Client::builder()
@@ -91,15 +95,23 @@ pub async fn execute(client: Client, request: reqwest::Request) -> Result<Respon
     let started = Instant::now();
     let mut response = client.execute(request).await.context("Request failed")?;
     let status = response.status().to_string();
+    let success = response.status().is_success();
     let is_json = response
         .headers()
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.to_ascii_lowercase().contains("json"));
-    let headers = response
+    let header_list: Vec<_> = response
         .headers()
         .iter()
-        .map(|(key, value)| format!("{key}: {}", String::from_utf8_lossy(value.as_bytes())))
+        .map(|(key, value)| {
+            let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+            (key.to_string(), value)
+        })
+        .collect();
+    let headers = header_list
+        .iter()
+        .map(|(key, value)| format!("{key}: {value}"))
         .collect::<Vec<_>>()
         .join("\n");
     let mut bytes = Vec::new();
@@ -126,6 +138,9 @@ pub async fn execute(client: Client, request: reqwest::Request) -> Result<Respon
         bytes: bytes.len(),
         elapsed_ms: started.elapsed().as_millis(),
         truncated,
+        success,
+        header_list,
+        raw: bytes,
     })
 }
 #[cfg(test)]

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0 — 2026-12-30
+
+- Capture values from response bodies and headers into private variables with the new Capture tab (Alt+5).
+- Paste a curl command into the URL field or the tree to create a request. Options that are not supported are listed.
+- Copy a request as curl with Ctrl+E, without secrets by default.
+- Name the request that captures a variable when that variable is missing.
+- Add a mouse button for find.
+
+Version 0.2.0 cannot open workspaces that contain capture rules.
+
 ## 0.2.0 — 2026-12-30
 
 Workspaces can now be committed and shared. This changes the file format: older versions cannot open files saved by this one, so upgrade together with everyone who shares a workspace.

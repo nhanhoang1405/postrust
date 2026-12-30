@@ -144,6 +144,7 @@ pub(super) fn editors(request: &Request) -> Vec<TextArea<'static>> {
         &request.headers,
         &request.body,
         &request.bearer,
+        &request.captures,
     ]
     .iter()
     .map(|s| text(s))

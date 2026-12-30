@@ -1,7 +1,9 @@
 //! The request workbench: state and the operations behind its controls.
-use crate::variables::{self, Part};
+use crate::variables::{self, Lookup, Part};
 use crate::{
+    capture::{self, Captured, Rule},
     clipboard::TextClipboard,
+    curl,
     http::{self, Response},
     model::{HistoryEntry, METHODS, Request, SAFE_METHODS, Workspace},
     output::Output,
@@ -18,6 +20,7 @@ use ratatui_textarea::TextArea;
 use std::collections::BTreeSet;
 use tokio::task::JoinHandle;
 
+mod commands;
 mod credentials;
 mod dialog;
 mod draw;
@@ -29,6 +32,7 @@ mod session;
 mod tests;
 mod tree;
 use dialog::{Dialog, DialogKind};
+use draw::{FIELDS, TABS};
 use environments::{EnvironmentEditor, Outcome};
 use find::Find;
 use input::Action;
@@ -56,10 +60,13 @@ const FOCUS: [Focus; 5] = [
     Focus::Response,
 ];
 struct Flight {
-    task: JoinHandle<Result<Response>>,
+    task: JoinHandle<Result<(Response, Captured)>>,
     request: Request,
     key: u64,
     note: Option<&'static str>,
+    /// Captured values go to the environment that the request was sent with.
+    environment: Option<String>,
+    captures: usize,
 }
 pub struct App {
     workspace: Workspace,
@@ -133,7 +140,7 @@ impl App {
             dialog_rect: Rect::default(),
             dialog_buttons: vec![],
             dialog_list: Rect::default(),
-            field_rects: vec![Rect::default(); 7],
+            field_rects: vec![Rect::default(); FIELDS.len()],
             hits: vec![],
             list_rect: Rect::default(),
             response_rect: Rect::default(),
@@ -165,6 +172,7 @@ impl App {
             headers: value(&self.fields[4]),
             body: value(&self.fields[5]),
             bearer: value(&self.fields[6]),
+            captures: value(&self.fields[7]),
         }
     }
     fn sync(&mut self) {
@@ -240,14 +248,18 @@ impl App {
         self.status = "Reloaded from disk; unsaved changes were discarded".into();
         Ok(())
     }
-    fn new_request(&mut self, duplicate: bool) {
-        self.sync();
+    fn collection_for_new_request(&mut self) -> String {
         let collection = self
             .selected_collection()
             .unwrap_or_else(|| "My collection".into());
         if !self.workspace.collections.contains(&collection) {
             self.workspace.collections.push(collection.clone());
         }
+        collection
+    }
+    fn new_request(&mut self, duplicate: bool) {
+        self.sync();
+        let collection = self.collection_for_new_request();
         let request = if duplicate && self.has_request() {
             let mut request = self.draft();
             request.name.push_str(" (copy)");
@@ -317,22 +329,90 @@ impl App {
     fn transmit(&mut self) {
         let request = self.draft();
         let lookup = self.workspace.lookup(self.store.private());
-        match http::build(&self.client, &request, &lookup) {
-            Ok(built) => {
+        let prepared = capture::parse(&request.captures)
+            .and_then(|rules| Ok((rules, http::build(&self.client, &request, &lookup)?)));
+        match prepared {
+            Ok((rules, built)) => {
                 self.view = View {
                     label: format!("{} {}", request.method, request.name),
                     ..View::default()
                 };
                 self.flight = Some(Flight {
-                    task: tokio::spawn(http::execute(self.client.clone(), built.request)),
+                    captures: rules.len(),
+                    task: tokio::spawn(perform(self.client.clone(), built.request, rules)),
                     request,
                     key: self.slots[self.current].key,
                     note: built.note,
+                    environment: self
+                        .workspace
+                        .active(self.store.private())
+                        .map(|e| e.name.clone()),
                 });
                 self.status = "Sending… · Esc cancels".into();
             }
-            Err(error) => self.status = format!("Cannot send: {error:#}"),
+            Err(error) => {
+                self.status = format!("Cannot send: {error:#}");
+                if let Some(source) = self.captured_by(&request, &lookup) {
+                    self.status = format!("{} · Send “{source}” to capture it", self.status);
+                }
+            }
         }
+    }
+    /// The request that captures the first variable missing from another one.
+    fn captured_by(&self, request: &Request, lookup: &Lookup) -> Option<&str> {
+        let fields = [
+            &request.url,
+            &request.params,
+            &request.headers,
+            &request.body,
+            &request.bearer,
+        ];
+        let missing = fields
+            .into_iter()
+            .flat_map(|field| variables::parts(field).unwrap_or_default())
+            .find_map(|part| match part {
+                Part::Variable(name) if lookup.get(name).is_none() => Some(name),
+                _ => None,
+            })?;
+        self.workspace
+            .requests
+            .iter()
+            .find(|r| {
+                capture::parse(&r.captures)
+                    .is_ok_and(|rules| rules.iter().any(|rule| rule.variable == missing))
+            })
+            .map(|r| r.name.as_str())
+    }
+    /// Stores captured values and describes the result for the status line.
+    fn keep_captured(&mut self, captured: Captured, environment: Option<String>) -> Option<String> {
+        let mut notes = vec![];
+        if !captured.values.is_empty() {
+            let names: Vec<_> = captured.values.iter().map(|(n, _)| n.as_str()).collect();
+            let known = environment
+                .as_ref()
+                .is_none_or(|name| self.workspace.environments.iter().any(|e| e.name == *name));
+            notes.push(if known {
+                format!("Captured {}", names.join(", "))
+            } else {
+                format!(
+                    "Not captured: environment {} no longer exists",
+                    environment.as_deref().unwrap_or_default()
+                )
+            });
+            if known
+                && let Err(error) = self.store.update_private(|private| {
+                    private
+                        .values_mut(environment.as_deref())
+                        .extend(captured.values);
+                })
+            {
+                notes.push(format!("Captured values not saved: {error:#}"));
+            }
+        }
+        if !captured.problems.is_empty() {
+            notes.push(format!("NOT CAPTURED: {}", captured.problems.join(", ")));
+        }
+        (!notes.is_empty()).then(|| notes.join(" · "))
     }
     pub async fn poll(&mut self) {
         if !self.flight.as_ref().is_some_and(|f| f.task.is_finished()) {
@@ -341,7 +421,7 @@ impl App {
         let flight = self.flight.take().unwrap();
         let mut result = Response::default();
         let mut outcome = match flight.task.await {
-            Ok(Ok(response)) => {
+            Ok(Ok((response, captured))) => {
                 let summary = format!(
                     "{} · {} ms · {} bytes{}",
                     response.status,
@@ -353,8 +433,14 @@ impl App {
                         ""
                     }
                 );
+                let kept = if response.success {
+                    self.keep_captured(captured, flight.environment)
+                } else {
+                    (flight.captures > 0)
+                        .then(|| "Nothing captured: the status is not 2xx".to_string())
+                };
                 result = response;
-                summary
+                kept.map_or(summary.clone(), |kept| format!("{summary} · {kept}"))
             }
             Ok(Err(error)) => {
                 result.body = format!("Request failed: {error:#}");
@@ -389,6 +475,20 @@ impl App {
             self.status = format!("{} · History not saved: {error:#}", self.status);
         }
     }
+}
+/// Sends a request and applies its capture rules, away from the interface.
+async fn perform(
+    client: reqwest::Client,
+    request: reqwest::Request,
+    rules: Vec<Rule>,
+) -> Result<(Response, Captured)> {
+    let response = http::execute(client, request).await?;
+    let captured = if response.success {
+        capture::run(&rules, &response.header_list, &response.raw)
+    } else {
+        Captured::default()
+    };
+    Ok((response, captured))
 }
 impl Drop for App {
     fn drop(&mut self) {

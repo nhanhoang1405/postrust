@@ -17,10 +17,19 @@ F8               Switch Collections / History
 
 REQUESTS
 Tab / Shift+Tab  Tree → Method → URL → Editor → Output
-Alt+1/2/3/4      Params / Headers / Body / Auth
+Alt+1/2/3/4/5    Params / Headers / Body / Auth / Capture
 F4 / Shift+F4    Next / previous request editor tab
 F5 / Ctrl+Enter  Send asynchronously
 Esc              Cancel running request, otherwise focus tree
+Paste curl       In URL or tree: creates a request from the command
+Ctrl+E           Copy as curl, without secrets unless you ask
+
+CAPTURE
+token = access_token           Field of a JSON response
+id = data.items[0].id          Nested fields and list items
+next = header:Location         Response header
+Saved as Private values of the environment in use, on 2xx only.
+A missing field shows a warning and keeps the old value.
 
 RESPONSES
 F6               Switch response Body / Headers

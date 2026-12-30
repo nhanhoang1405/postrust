@@ -1,5 +1,7 @@
 mod app;
+mod capture;
 mod clipboard;
+mod curl;
 mod http;
 mod json;
 mod launcher;

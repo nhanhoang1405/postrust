@@ -26,7 +26,7 @@ cargo install --path . --locked
 postrust
 ```
 
-The current version is **0.2.0**. See [CHANGELOG.md](CHANGELOG.md) for release notes and [ROADMAP.md](ROADMAP.md) for plans, including what postrust will not do. The crate is not published to crates.io.
+The current version is **0.3.0**. See [CHANGELOG.md](CHANGELOG.md) for release notes and [ROADMAP.md](ROADMAP.md) for plans, including what postrust will not do. The crate is not published to crates.io.
 
 ## Workspaces
 
@@ -67,7 +67,7 @@ The collection tab shows the workspace name and groups requests under expandable
 
 Dialogs support Tab, Shift+Tab, Enter, Esc, and clickable Apply / Cancel buttons. Deleting a collection explicitly shows the number of contained requests to be removed. Deleting all requests leaves a usable empty workspace.
 
-The request editor includes a request name, a collection selector, method, URL, and Params / Headers / Body / Auth tabs. Alt+1/2/3/4 selects those tabs directly; F4 / Shift+F4 cycles them. Tab in the workbench visits only Collections, Method, URL, the active request editor, and Output; action buttons, name and collection fields remain clickable. Switching requests preserves drafts and undo history in memory, and each request shows its own last response. The 20 most recent responses are kept until you leave the workspace. Ctrl+S saves all workspace changes.
+The request editor includes a request name, a collection selector, method, URL, and Params / Headers / Body / Auth / Capture tabs. Alt+1/2/3/4/5 selects those tabs directly; F4 / Shift+F4 cycles them. Tab in the workbench visits only Collections, Method, URL, the active request editor, and Output; action buttons, name and collection fields remain clickable. Switching requests preserves drafts and undo history in memory, and each request shows its own last response. The 20 most recent responses are kept until you leave the workspace. Ctrl+S saves all workspace changes.
 
 ## Environments
 
@@ -134,6 +134,30 @@ Responses retain up to **2 MiB** after decompression and label truncated preview
 
 **History** / F8 shows the last 50 completed attempts, including network failures. A click or the arrows select an attempt and show its result; Enter restores it as a new request. History saves itself, and response bodies are not kept in it.
 
+### Capturing values
+
+The **Capture** tab copies values from a response into variables, so a login request can supply the token that other requests use. Write one rule per line:
+
+```text
+token = access_token
+first_id = data.items[0].id
+odd_name = data["a.b"]
+next = header:Location
+```
+
+Captured values are saved in the Private variables of the environment the request was sent with, never in the workspace file. Rules run only when the status is 2xx. If a field is missing or `null`, the status line says `NOT CAPTURED` and the variable keeps its old value. Numbers keep their exact digits; objects and lists are stored as JSON. Values are read from the first 2 MiB; a longer JSON response cannot be captured from.
+
+When a request needs a variable that is not set, the error names the request that captures it.
+
+### curl
+
+**Paste a curl command** into the URL field or the tree to create a new request in the selected collection; the open request is not changed. Browsers offer this as "Copy as cURL" (choose the bash form). Shell variables such as `$token` become `{{token}}`, and a Bearer header moves to the Auth tab. Anything the request does not reproduce, such as `-k`, `-L` or `-d @file`, is listed in the status line.
+
+**Ctrl+E** copies the open request as a curl command for Linux shells. If it uses private values, postrust asks which form to copy:
+
+- **Without secrets** (the default) writes private values and typed credentials as shell variables such as `"$token"`. Credentials typed into the request body are not recognised.
+- **With secrets** writes the complete command. Take care where you paste it.
+
 ## Keyboard and mouse
 
 | Control | Action |
@@ -143,7 +167,7 @@ Responses retain up to **2 MiB** after decompression and label truncated preview
 | F2 / Ctrl+W | Workspace chooser |
 | F3 | Edit environments and variables |
 | F9 | Choose the environment in use |
-| Alt+1 / Alt+2 / Alt+3 / Alt+4 | Params / Headers / Body / Auth; focus its editor |
+| Alt+1 / Alt+2 / Alt+3 / Alt+4 / Alt+5 | Params / Headers / Body / Auth / Capture; focus its editor |
 | F4 / Shift+F4 | Next / previous request editor tab |
 | F5 / Ctrl+Enter | Send request |
 | F6 | Switch response body / headers |
@@ -152,6 +176,7 @@ Responses retain up to **2 MiB** after decompression and label truncated preview
 | F8 | Switch Collections / History |
 | Ctrl+G | New collection |
 | Ctrl+N / Ctrl+D | New / duplicate request |
+| Ctrl+E | Copy the request as a curl command |
 | Ctrl+S | Save workspace |
 | Ctrl+C / Ctrl+V | Copy / paste |
 | Ctrl+A | Select all text in editor or output |
@@ -191,13 +216,14 @@ cargo build --release --locked
 python3 scripts/smoke_tui.py
 python3 scripts/smoke_workspaces.py
 python3 scripts/smoke_sharing.py
+python3 scripts/smoke_transfer.py
 ```
 
 Layout tests render controls at 72×26, 80×26, 100×30, 120×40, and 160×48, checking complete labels, aligned controls, and non-overlapping hit areas. Text screen captures are written to `target/ui-review/` for inspection.
 
-The smoke tests use real Unix pseudo-terminals and isolated config directories, and can run at the same time. The HTTP test uses a local server to verify sending, auth, body, params, clipboard, Unicode, history and persistence. The workspace test creates and reopens two workspaces, checks environment isolation, and manages collections and requests through mouse and keyboard events. The sharing test upgrades a workspace that contains credentials and checks that none of them reach the shared file.
+The smoke tests use real Unix pseudo-terminals and isolated config directories, and can run at the same time. The HTTP test uses a local server to verify sending, auth, body, params, clipboard, Unicode, history and persistence. The workspace test creates and reopens two workspaces, checks environment isolation, and manages collections and requests through mouse and keyboard events. The sharing test upgrades a workspace that contains credentials and checks that none of them reach the shared file. The transfer test imports a curl command, captures a token, and runs the exported commands with the real `curl` to compare what the server receives.
 
-GitHub Actions runs these checks and verifies the declared Rust 1.88 minimum. Pushing a tag such as `v0.2.0` that matches the version in Cargo.toml builds a Linux binary and publishes a GitHub release. The package can be verified locally with `cargo package --locked`.
+GitHub Actions runs these checks and verifies the declared Rust 1.88 minimum. Pushing a tag such as `v0.3.0` that matches the version in Cargo.toml builds a Linux binary and publishes a GitHub release. The package can be verified locally with `cargo package --locked`.
 
 ## Code layout
 
@@ -207,6 +233,7 @@ GitHub Actions runs these checks and verifies the declared Rust 1.88 minimum. Pu
 - `src/app/session.rs`: editors and responses kept per request.
 - `src/app/environments.rs`: the F3 dialog.
 - `src/app/credentials.rs`: moving typed credentials to private variables.
+- `src/app/commands.rs`: curl import and copying.
 - `src/app/tree.rs`, `dialog.rs`, `find.rs`, `input.rs`, `draw.rs`: collection tree, other dialogs, find bar, keyboard and mouse routing, and rendering.
 - `src/ui.rs`: shared controls, styling, text editing and cursor mapping.
 - `src/output.rs`: read-only response selection, searching, copying and scrolling.
@@ -214,6 +241,8 @@ GitHub Actions runs these checks and verifies the declared Rust 1.88 minimum. Pu
 - `src/store.rs`: workspace and private files, conflict detection and upgrades.
 - `src/variables.rs`: variable lookup and substitution.
 - `src/secrets.rs`: finding credentials typed into requests.
+- `src/capture.rs`: rules that copy response values into variables.
+- `src/curl.rs`: reading and writing curl commands.
 - `src/http.rs`: request building, transport and response limits.
 - `src/json.rs`: JSON indentation that leaves values untouched.
 - `src/clipboard.rs`: terminal clipboard writes, desktop clipboard reads, and internal fallback.

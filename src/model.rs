@@ -23,6 +23,9 @@ pub struct Request {
     pub headers: String,
     pub body: String,
     pub bearer: String,
+    /// Rules that copy response values into private variables.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub captures: String,
 }
 impl Default for Request {
     fn default() -> Self {
@@ -35,6 +38,7 @@ impl Default for Request {
             headers: "accept: */*\nContent-Type: application/json".into(),
             body: String::new(),
             bearer: String::new(),
+            captures: String::new(),
         }
     }
 }

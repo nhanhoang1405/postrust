@@ -66,10 +66,12 @@ class Session:
                 return
         raise AssertionError(f"Still showing {text!r}:\n{self.screen.text}")
 
-    def click(self, text):
+    def click(self, text, last=False):
+        """Clicks the first match, or the last one for buttons below text that names them."""
         self.wait(text)
         self.settle()
-        for y, line in enumerate(self.screen.text.splitlines()):
+        lines = list(enumerate(self.screen.text.splitlines()))
+        for y, line in reversed(lines) if last else lines:
             if text in line:
                 x = line.index(text) + 1
                 self.send(f"\x1b[<0;{x};{y+1}M\x1b[<0;{x};{y+1}m".encode())

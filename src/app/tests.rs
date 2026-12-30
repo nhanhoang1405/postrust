@@ -91,8 +91,14 @@ fn rendered_controls_fit_and_remain_aligned_at_supported_terminal_sizes() {
             "Rename F7",
             "Delete",
             "Send F5",
-            "Response body",
-            "Response headers",
+            if width >= 81 { "Response body" } else { "Body" },
+            if width >= 81 {
+                "Response headers"
+            } else {
+                "Headers"
+            },
+            if width >= 100 { "curl ^E" } else { "Capture" },
+            "Find ^F",
             "Env F9",
         ] {
             assert!(
@@ -144,7 +150,7 @@ fn rendered_controls_fit_and_remain_aligned_at_supported_terminal_sizes() {
                     assert_eq!(buffer[(rect.x, rect.bottom() - 1)].symbol(), "└");
                     assert_centered_label(buffer, rect.inner(Margin::new(1, 1)));
                 }
-                Action::RequestTab(_) | Action::ResponseTab(_) => {
+                Action::RequestTab(_) | Action::ResponseTab(_) | Action::Find | Action::Curl => {
                     assert_centered_label(buffer, *rect);
                 }
                 Action::PickEnvironment => assert_eq!((rect.y, rect.right()), (0, width)),
@@ -799,7 +805,7 @@ fn tab_navigation_has_only_five_stops_and_skips_action_buttons() {
 fn direct_request_tab_shortcuts_focus_the_editor_without_changing_text() {
     let mut app = sample();
     for origin in FOCUS {
-        for (tab, digit) in ['1', '2', '3', '4'].iter().enumerate() {
+        for (tab, digit) in ['1', '2', '3', '4', '5'].iter().enumerate() {
             app.focus = origin;
             app.key(KeyEvent::new(KeyCode::Char(*digit), M::ALT));
             assert_eq!(app.tab, tab);
@@ -810,7 +816,7 @@ fn direct_request_tab_shortcuts_focus_the_editor_without_changing_text() {
     key(&mut app, KeyCode::F(4));
     assert_eq!(app.tab, 0);
     app.key(KeyEvent::new(KeyCode::F(4), M::SHIFT));
-    assert_eq!(app.tab, 3);
+    assert_eq!(app.tab, 4);
     assert_eq!(app.draft(), before);
 }
 #[test]
@@ -1073,4 +1079,136 @@ fn a_file_changed_on_disk_asks_before_saving() {
     key(&mut app, KeyCode::Char('o'));
     assert!(app.should_leave());
     std::fs::remove_dir_all(dir).unwrap();
+}
+#[tokio::test]
+async fn captured_values_are_private_and_reach_the_next_request() {
+    let (mut app, dir) = stored("capture");
+    let url = serve(&[
+        r#"{"access_token":"SECRET","user":{"id":7}}"#,
+        "{}",
+        r#"{"access_token":null}"#,
+    ])
+    .await;
+    app.fields[2] = text(&url);
+    app.fields[7] = text("token = access_token\nuser_id = user.id\nnone = missing");
+    app.select_request(2);
+    app.fields[2] = text(&format!("{url}/{{{{user_id}}}}"));
+    app.fields[6] = text("{{token}}");
+    app.send();
+    assert!(app.flight.is_none());
+    assert!(
+        app.status.contains("Undefined variable")
+            && app.status.contains("Send “List accounts” to capture it"),
+        "{}",
+        app.status
+    );
+    app.select_request(0);
+    app.dirty = false;
+    app.send();
+    finish(&mut app).await;
+    assert!(
+        app.status.contains("Captured token, user_id"),
+        "{}",
+        app.status
+    );
+    assert!(app.status.contains("NOT CAPTURED: none (no field missing)"));
+    assert!(!app.status.contains("SECRET") && !app.dirty);
+    assert_eq!(app.store.private().environments["Local"]["token"], "SECRET");
+    app.select_request(2);
+    app.send();
+    finish(&mut app).await;
+    assert!(app.status.starts_with("200 OK"), "{}", app.status);
+    // A value that is missing keeps the old one.
+    app.select_request(0);
+    app.fields[7] = text("token = access_token");
+    app.send();
+    finish(&mut app).await;
+    assert!(app.status.contains("token (the value is null)"));
+    assert_eq!(app.store.private().environments["Local"]["token"], "SECRET");
+    ctrl(&mut app, 's');
+    let committed = on_disk(&app);
+    assert!(!committed.contains("SECRET"));
+    assert!(committed.contains("token = access_token"));
+    app.fields[7] = text("broken");
+    app.send();
+    assert!(app.status.contains("Capture line 1"), "{}", app.status);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[tokio::test]
+async fn failed_requests_capture_nothing() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _ = socket.read(&mut [0; 4096]).await;
+        let _ = socket
+            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 13\r\n\r\n{\"token\":\"x\"}")
+            .await;
+    });
+    let mut app = sample();
+    app.fields[2] = text(&format!("http://{address}"));
+    app.fields[7] = text("token = token");
+    app.send();
+    finish(&mut app).await;
+    assert!(app.status.starts_with("401") && app.status.contains("Nothing captured"));
+    assert!(app.store.private().environments.is_empty());
+}
+#[test]
+fn pasting_curl_creates_a_request_and_never_overwrites_one() {
+    let mut app = sample();
+    app.focus = Focus::Url;
+    let before = app.draft();
+    app.paste("curl 'https://api.example/users' -k \\\n  -H 'X-Test: 1'");
+    assert_eq!(app.workspace.requests.len(), 4);
+    assert_eq!(app.workspace.requests[0], before);
+    assert_eq!(value(&app.fields[2]), "https://api.example/users");
+    assert_eq!(value(&app.fields[1]), "Accounts");
+    assert!(app.status.contains("left out: -k"), "{}", app.status);
+    app.paste("curl 'unclosed");
+    assert!(app.status.contains("Cannot import"));
+    assert_eq!(app.workspace.requests.len(), 4);
+    // Elsewhere it is ordinary text.
+    app.focus = Focus::Editor;
+    app.tab = 2;
+    app.paste("curl x");
+    assert_eq!(value(&app.fields[5]), "curl x");
+    app.workspace.requests.clear();
+    app.slots.clear();
+    app.open_request(0);
+    app.paste("curl https://api.example");
+    assert_eq!(app.workspace.requests.len(), 1);
+}
+#[test]
+fn copying_as_curl_hides_secrets_unless_asked() {
+    let mut app = sample();
+    ctrl(&mut app, 'e');
+    assert!(app.dialog.is_none(), "nothing to hide");
+    assert!(
+        app.clipboard
+            .paste()
+            .unwrap()
+            .starts_with("curl 'http://localhost:8000/get'")
+    );
+    app.fields[6] = text("{{token}}");
+    app.store
+        .update_private(|p| {
+            p.shared.insert("token".into(), "SECRET".into());
+        })
+        .unwrap();
+    ctrl(&mut app, 'e');
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(72, 26)).unwrap();
+    terminal.draw(|f| app.draw(f)).unwrap();
+    let screen = snapshot(&terminal);
+    for label in ["Without secrets", "With secrets", "Cancel", "$token"] {
+        assert!(screen.contains(label), "Missing {label}:\n{screen}");
+    }
+    assert!(!screen.contains("SECRET"));
+    key(&mut app, KeyCode::Enter);
+    let copied = app.clipboard.paste().unwrap();
+    assert!(copied.contains("\"$token\"") && !copied.contains("SECRET"));
+    ctrl(&mut app, 'e');
+    key(&mut app, KeyCode::Char('w'));
+    assert!(app.clipboard.paste().unwrap().contains("Bearer SECRET"));
+    assert!(app.status.contains("with secrets"));
 }

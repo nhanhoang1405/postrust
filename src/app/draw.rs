@@ -1,8 +1,8 @@
 //! Workbench layout and rendering.
 use super::*;
 
-pub(super) const TABS: [&str; 4] = ["Params", "Headers", "Body", "Auth"];
-pub(super) const FIELDS: [&str; 7] = [
+pub(super) const TABS: [&str; 5] = ["Params", "Headers", "Body", "Auth", "Capture"];
+pub(super) const FIELDS: [&str; 8] = [
     " Request name ",
     " Collection ",
     " URL ",
@@ -10,6 +10,7 @@ pub(super) const FIELDS: [&str; 7] = [
     " Headers · Name: value ",
     " Body · raw text / JSON ",
     " Bearer token ",
+    " Capture · variable = field.path or header:Name ",
 ];
 impl App {
     pub(super) fn draw_button(
@@ -129,7 +130,7 @@ impl App {
                 "F6 output · F8 history",
             ]),
             fit(&[
-                "Tab focus · Alt+1–4 tabs · ^C/^V copy/paste · ^Q quit",
+                "Tab focus · Alt+1–5 tabs · ^C/^V copy/paste · ^Q quit",
                 "Tab · ^C/^V · ^Q quit",
             ]),
         ];
@@ -389,41 +390,51 @@ impl App {
         );
         self.hits.push((Action::PickEnvironment, rect));
     }
+    /// One row of tabs followed by actions, each as wide as its label needs.
     pub(super) fn draw_tabs(&mut self, frame: &mut Frame, area: Rect, request: bool) {
-        let labels: &[&str] = if request {
-            &TABS
-        } else {
-            &["Response body", "Response headers"]
-        };
-        let widths: Vec<_> = labels
-            .iter()
-            .map(|_| Constraint::Ratio(1, labels.len() as u32))
-            .collect();
-        let rects = Layout::horizontal(widths).split(area);
-        for (i, label) in labels.iter().enumerate() {
-            let active = i == if request { self.tab } else { self.response_tab };
-            frame.render_widget(
-                Paragraph::new(if request {
+        let mut cells: Vec<(String, Action, Option<bool>)> = vec![];
+        if request {
+            let numbered = area.width >= 48;
+            for (i, label) in TABS.iter().enumerate() {
+                let label = if numbered {
                     format!("{} {label}", i + 1)
                 } else {
                     label.to_string()
-                })
-                .alignment(Alignment::Center)
-                .style(if active {
-                    selected()
-                } else {
-                    Style::default().fg(MUTED)
-                }),
-                rects[i],
+                };
+                cells.push((label, Action::RequestTab(i), Some(i == self.tab)));
+            }
+            if area.width >= 58 {
+                cells.push(("curl ^E".into(), Action::Curl, None));
+            }
+        } else {
+            let labels = if area.width >= 52 {
+                ["Response body", "Response headers"]
+            } else {
+                ["Body", "Headers"]
+            };
+            for (i, label) in labels.into_iter().enumerate() {
+                let active = Some(i == self.response_tab);
+                cells.push((label.into(), Action::ResponseTab(i), active));
+            }
+            cells.push(("Find ^F".into(), Action::Find, None));
+        }
+        let widths = cells
+            .iter()
+            .map(|(label, ..)| Constraint::Fill(label.len() as u16 + 2));
+        let rects = Layout::horizontal(widths).split(area);
+        for ((label, action, active), rect) in cells.into_iter().zip(rects.iter()) {
+            let style = match active {
+                Some(true) => selected(),
+                Some(false) => Style::default().fg(MUTED),
+                None => Style::default().fg(ACCENT),
+            };
+            frame.render_widget(
+                Paragraph::new(label)
+                    .alignment(Alignment::Center)
+                    .style(style),
+                *rect,
             );
-            self.hits.push((
-                if request {
-                    Action::RequestTab(i)
-                } else {
-                    Action::ResponseTab(i)
-                },
-                rects[i],
-            ));
+            self.hits.push((action, *rect));
         }
     }
 }

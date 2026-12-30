@@ -1,0 +1,389 @@
+//! Workbench layout and rendering.
+use super::*;
+
+pub(super) const TABS: [&str; 4] = ["Params", "Headers", "Body", "Auth"];
+pub(super) const FIELDS: [&str; 7] = [
+    " Request name ",
+    " Collection ",
+    " URL ",
+    " Params · key=value ",
+    " Headers · Name: value ",
+    " Body · raw text / JSON ",
+    " Bearer token ",
+];
+impl App {
+    pub(super) fn draw_button(
+        &mut self,
+        frame: &mut Frame,
+        label: &str,
+        rect: Rect,
+        action: Action,
+        active: bool,
+    ) {
+        button(frame, label, rect, active);
+        self.hits.push((action, rect));
+    }
+    pub(super) fn draw_field(&mut self, frame: &mut Frame, index: usize, rect: Rect, focus: Focus) {
+        field(
+            frame,
+            &mut self.fields[index],
+            FIELDS[index],
+            rect,
+            self.focus == focus,
+        );
+        self.field_rects[index] = rect;
+        self.hits.push((Action::Focus(focus), rect));
+    }
+    pub fn draw(&mut self, frame: &mut Frame) {
+        let area = frame.area();
+        self.hits.clear();
+        self.field_rects.fill(Rect::default());
+        self.list_rect = Rect::default();
+        self.response_rect = Rect::default();
+        self.dialog_buttons.clear();
+        self.dialog_list = Rect::default();
+        self.dialog_rect = Rect::default();
+        if area.width < 72 || area.height < 26 {
+            frame.render_widget(
+                Paragraph::new("Resize to at least 72 × 26. Ctrl+Q quits."),
+                area,
+            );
+            if self.dialog.is_some() {
+                self.draw_dialog(frame, area);
+            }
+            return;
+        }
+        let status = if !self.dirty {
+            Text::from(self.status.as_str())
+        } else if self.status.is_empty() || self.status.starts_with("Saved ") {
+            Text::from("Unsaved")
+        } else {
+            Text::from(format!("Unsaved · {}", self.status))
+        };
+        let status_rows = if status.width() == 0 {
+            0
+        } else if status.height() == 1 && status.width() <= usize::from(area.width - 2) {
+            1
+        } else {
+            2
+        };
+        let regions = Layout::vertical([
+            Constraint::Min(18),
+            Constraint::Length(status_rows),
+            Constraint::Length(3),
+        ])
+        .split(area);
+        if status_rows != 0 {
+            frame.render_widget(
+                Paragraph::new(status)
+                    .wrap(Wrap { trim: false })
+                    .style(Style::default().fg(MUTED)),
+                regions[1].inner(Margin::new(1, 0)),
+            );
+        }
+        let columns = Layout::horizontal([
+            Constraint::Length((area.width / 4).clamp(28, 36)),
+            Constraint::Min(44),
+        ])
+        .split(regions[0]);
+        self.draw_tree(frame, columns[0]);
+        if self.has_request() {
+            self.draw_request(frame, columns[1]);
+        } else {
+            frame.render_widget(
+                Paragraph::new("No request selected").block(panel(" Request ", false)),
+                columns[1],
+            );
+        }
+        let (workspaces, environment) = if area.width >= 81 {
+            (("F2 Workspaces", 17), ("F3 Environment", 18))
+        } else {
+            (("F2 Spaces", 13), ("F3 Env.", 11))
+        };
+        let footer = Layout::horizontal([
+            Constraint::Min(24),
+            Constraint::Length(workspaces.1),
+            Constraint::Length(environment.1),
+            Constraint::Length(11),
+            Constraint::Length(11),
+        ])
+        .split(regions[2]);
+        let info = footer[0].inner(Margin::new(1, 0));
+        let width = usize::from(info.width);
+        let fit = |options: &[&'static str]| {
+            options
+                .iter()
+                .copied()
+                .map(Line::from)
+                .find(|line| line.width() <= width)
+                .unwrap_or_default()
+        };
+        let shortcuts = [
+            fit(&[
+                "↑↓ select · ←→ expand · Enter open",
+                "↑↓ select · ←→ expand",
+            ]),
+            fit(&[
+                "F4 editor tabs · F6 response tabs · F8 history",
+                "F6 output · F8 history",
+            ]),
+            fit(&[
+                "Tab focus · Alt+1–4 tabs · ^C/^V copy/paste · ^Q quit",
+                "Tab · ^C/^V · ^Q quit",
+            ]),
+        ];
+        frame.render_widget(
+            Paragraph::new(Vec::from(shortcuts)).style(Style::default().fg(MUTED)),
+            info,
+        );
+        for (i, label, action) in [
+            (1, workspaces.0, Action::Workspace),
+            (2, environment.0, Action::Environment),
+            (3, "^S Save", Action::Save),
+            (4, "F1 Help", Action::Help),
+        ] {
+            self.draw_button(frame, label, footer[i], action, false);
+        }
+        if self.dialog.is_some() {
+            self.draw_dialog(
+                frame,
+                Rect {
+                    height: regions[2].y - area.y,
+                    ..area
+                },
+            );
+        }
+    }
+    pub(super) fn draw_tree_buttons(&mut self, frame: &mut Frame, area: Rect) {
+        let [tabs, create, manage] = Layout::vertical([Constraint::Length(3); 3]).areas(area);
+        let columns = Layout::horizontal([
+            Constraint::Length(area.width.saturating_sub(19).max(16)),
+            Constraint::Fill(1),
+        ]);
+        let [project_button, history] = columns.areas(tabs);
+        let [request, collection] = columns.areas(create);
+        let [rename, delete] = columns.areas(manage);
+        let collection_label = match collection.width {
+            19.. => "+ Collection ^G",
+            13.. => "+ Coll ^G",
+            _ => "+ Col ^G",
+        };
+        let project = self
+            .workspace
+            .name
+            .trim()
+            .lines()
+            .next()
+            .unwrap_or("Collections");
+        let label = fit_label(project, usize::from(project_button.width - 4)).into_owned();
+        for (label, rect, action, active) in [
+            (
+                label.as_ref(),
+                project_button,
+                Action::Collections,
+                !self.history_mode,
+            ),
+            ("History", history, Action::History, self.history_mode),
+            ("+ Request ^N", request, Action::NewRequest, false),
+            (collection_label, collection, Action::NewCollection, false),
+            ("Rename F7", rename, Action::Rename, false),
+            ("Delete", delete, Action::Delete, false),
+        ] {
+            self.draw_button(frame, label, rect, action, active);
+        }
+    }
+    pub(super) fn draw_tree(&mut self, frame: &mut Frame, area: Rect) {
+        let parts = Layout::vertical([Constraint::Length(9), Constraint::Min(6)]).split(area);
+        self.draw_tree_buttons(frame, parts[0]);
+        self.list_rect = parts[1];
+        self.hits
+            .push((Action::Focus(Focus::Requests), self.list_rect));
+        let items: Vec<_> = if self.history_mode {
+            self.workspace
+                .history
+                .iter()
+                .map(|h| ListItem::new(format!("{} {}", h.request.method, h.request.name)))
+                .collect()
+        } else {
+            self.rows()
+                .iter()
+                .map(|node| match node {
+                    Node::Collection(name) => {
+                        let count = self
+                            .workspace
+                            .requests
+                            .iter()
+                            .filter(|r| r.collection == *name)
+                            .count();
+                        ListItem::new(format!(
+                            "{} {name} ({count})",
+                            if self.collapsed.contains(name) {
+                                "▸"
+                            } else {
+                                "▾"
+                            }
+                        ))
+                        .style(Style::default().fg(ACCENT))
+                    }
+                    Node::Request(index) => {
+                        let request = if *index == self.current {
+                            self.draft()
+                        } else {
+                            self.workspace.requests[*index].clone()
+                        };
+                        let branch = if self
+                            .workspace
+                            .requests
+                            .iter()
+                            .skip(index + 1)
+                            .any(|r| r.collection == request.collection)
+                        {
+                            "├"
+                        } else {
+                            "└"
+                        };
+                        ListItem::new(format!("  {branch} {} {}", request.method, request.name))
+                    }
+                })
+                .collect()
+        };
+        self.list_state.select(if items.is_empty() {
+            None
+        } else {
+            Some(if self.history_mode {
+                self.history_selected.min(items.len() - 1)
+            } else {
+                self.tree_selected.min(items.len() - 1)
+            })
+        });
+        let title = if self.history_mode {
+            " History · Enter restores "
+        } else {
+            " Request tree "
+        };
+        frame.render_stateful_widget(
+            List::new(items)
+                .block(panel(title, self.focus == Focus::Requests))
+                .highlight_style(selected())
+                .highlight_symbol("› "),
+            self.list_rect,
+            &mut self.list_state,
+        );
+    }
+    pub(super) fn draw_request(&mut self, frame: &mut Frame, area: Rect) {
+        let remaining = area.height.saturating_sub(8);
+        let editor_h = (remaining * 45 / 100).max(4);
+        let response_h = remaining.saturating_sub(editor_h);
+        let parts = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Length(editor_h),
+            Constraint::Length(1),
+            Constraint::Length(response_h),
+        ])
+        .split(area);
+        let metadata = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(parts[0]);
+        self.draw_field(frame, 0, metadata[0], Focus::Name);
+        frame.render_widget(
+            Paragraph::new(format!("{} ▸", value(&self.fields[1]))).block(panel(
+                " Collection · move ",
+                self.focus == Focus::Collection,
+            )),
+            metadata[1],
+        );
+        self.hits
+            .push((Action::Focus(Focus::Collection), metadata[1]));
+        let url = Layout::horizontal([
+            Constraint::Length(10),
+            Constraint::Fill(1),
+            Constraint::Length(13),
+        ])
+        .split(parts[1]);
+        frame.render_widget(
+            Paragraph::new(METHODS[self.method])
+                .alignment(Alignment::Center)
+                .block(panel(" Method ", self.focus == Focus::Method)),
+            url[0],
+        );
+        self.hits.push((Action::Focus(Focus::Method), url[0]));
+        self.draw_field(frame, 2, url[1], Focus::Url);
+        self.draw_button(
+            frame,
+            if self.flight.is_some() {
+                "Sending"
+            } else {
+                "Send F5"
+            },
+            url[2],
+            Action::Focus(Focus::Send),
+            self.focus == Focus::Send,
+        );
+        self.draw_tabs(frame, parts[2], true);
+        self.draw_field(frame, self.tab + 3, parts[3], Focus::Editor);
+        self.draw_tabs(frame, parts[4], false);
+        self.response_rect = parts[5];
+        self.hits.push((Action::Focus(Focus::Response), parts[5]));
+        let response = &self.view.response;
+        let title = if !response.status.is_empty() {
+            format!(
+                " {} · {} ms · {} B{} ",
+                response.status,
+                response.elapsed_ms,
+                response.bytes,
+                if response.truncated {
+                    " · LIMITED"
+                } else {
+                    ""
+                }
+            )
+        } else {
+            format!(" {} ", self.view.label)
+        };
+        self.view.output.draw(
+            frame,
+            self.response_tab,
+            parts[5],
+            &title,
+            self.focus == Focus::Response,
+        );
+    }
+    pub(super) fn draw_tabs(&mut self, frame: &mut Frame, area: Rect, request: bool) {
+        let labels: &[&str] = if request {
+            &TABS
+        } else {
+            &["Response body", "Response headers"]
+        };
+        let widths: Vec<_> = labels
+            .iter()
+            .map(|_| Constraint::Ratio(1, labels.len() as u32))
+            .collect();
+        let rects = Layout::horizontal(widths).split(area);
+        for (i, label) in labels.iter().enumerate() {
+            let active = i == if request { self.tab } else { self.response_tab };
+            frame.render_widget(
+                Paragraph::new(if request {
+                    format!("{} {label}", i + 1)
+                } else {
+                    label.to_string()
+                })
+                .alignment(Alignment::Center)
+                .style(if active {
+                    selected()
+                } else {
+                    Style::default().fg(MUTED)
+                }),
+                rects[i],
+            );
+            self.hits.push((
+                if request {
+                    Action::RequestTab(i)
+                } else {
+                    Action::ResponseTab(i)
+                },
+                rects[i],
+            ));
+        }
+    }
+}

@@ -1,0 +1,51 @@
+WORKSPACES
+F2 / Ctrl+W      Return to the workspace chooser
+F3               Edit this workspace's environment (JSON object)
+Ctrl+S           Save requests, collections, environment and history
+
+COLLECTIONS
+Up / Down        Navigate folders and requests
+Left / Right     Collapse / expand a folder; Left goes to parent
+Enter / click    Toggle a folder or open a request
+Ctrl+G           Create a collection (empty folders are retained)
+F7               Rename the selected collection
+Delete           Delete selected request or collection (asks first)
+Ctrl+N / Ctrl+D  New / duplicate request in the selected collection
+Collection field Enter / click to move request to another collection
+F8               Switch Collections / History
+
+REQUESTS
+Tab / Shift+Tab  Tree → Method → URL → Editor → Output
+Alt+1/2/3/4      Params / Headers / Body / Auth
+F4 / Shift+F4    Next / previous request editor tab
+F5 / Ctrl+Enter  Send asynchronously
+Esc              Cancel running request, otherwise focus tree
+F6               Switch response Body / Headers
+Arrows / PgUp/Dn Scroll response (Ctrl/Alt+arrows: faster)
+Home / End       First / last response line
+
+CLIPBOARD
+Ctrl+C / Ctrl+V  Copy / paste in text fields
+Ctrl+A           Select all text, including output
+Shift+arrows     Select output text; Ctrl+C copies selection
+Ctrl+Z / Ctrl+Y  Undo / redo (replacement uses two steps)
+Mouse            Click controls and text; drag text to select
+Wheel            Scroll panel under pointer; Shift scrolls sideways
+
+ENVIRONMENT
+Each workspace owns one variable map. There is no profile switch.
+{{variable}} works in URL, params, headers, body and bearer auth.
+Workspace values override process environment variables.
+Undefined variables prevent sending. Tokens are masked in Auth.
+
+HTTP
+Headers: Name: value; params: key=value (one per line).
+Blank lines and # comments are ignored in headers/params.
+New requests use accept: */* and Content-Type: application/json.
+HTTP errors and redirects remain inspectable. Timeout: 30 seconds.
+Response preview is capped at 2 MiB; JSON is pretty printed.
+History retains 50 attempts, without persisted response bodies.
+
+Ctrl+Q quits. Unsaved edits prompt Save / Discard / Cancel.
+Workspace files can contain credentials in plain text (Unix: 0600).
+F1 / Esc closes help.

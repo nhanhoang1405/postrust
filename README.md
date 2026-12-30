@@ -163,7 +163,9 @@ GitHub Actions runs these checks and verifies the declared Rust 1.88 minimum. Th
 
 - `src/main.rs`: CLI, terminal lifecycle, workspace/workbench routing.
 - `src/launcher.rs`: workspace creation, opening, discovery and recent list.
-- `src/app.rs`: collection tree, workbench, dialogs, mouse and asynchronous operations.
+- `src/app/mod.rs`: workbench state, saving, and sending requests.
+- `src/app/session.rs`: editors and responses kept per request.
+- `src/app/tree.rs`, `dialog.rs`, `input.rs`, `draw.rs`: collection tree, modal dialogs, keyboard and mouse routing, and rendering.
 - `src/ui.rs`: shared controls, styling, text editing and cursor mapping.
 - `src/output.rs`: read-only response selection, copying and scrolling.
 - `src/model.rs`: workspace storage, collections, environment resolution and migration.

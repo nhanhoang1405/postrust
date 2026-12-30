@@ -25,10 +25,15 @@ impl App {
         self.hits.push((action, rect));
     }
     pub(super) fn draw_field(&mut self, frame: &mut Frame, index: usize, rect: Rect, focus: Focus) {
+        let title = if index == 5 && multipart::is_form_request(&value(&self.fields[4])) {
+            " Body · form: name=value or name=@file "
+        } else {
+            FIELDS[index]
+        };
         field(
             frame,
             &mut self.fields[index],
-            FIELDS[index],
+            title,
             rect,
             self.focus == focus,
             false,
@@ -350,16 +355,22 @@ impl App {
         let response = &self.view.response;
         let title = if !response.status.is_empty() {
             format!(
-                " {} · {} ms · {} B{} ",
+                " {} · {} ms · {}{} ",
                 response.status,
                 response.elapsed_ms,
-                response.bytes,
-                if response.truncated {
+                size_label(response.raw.size()),
+                if response.raw.missing().is_some() {
+                    " · INCOMPLETE"
+                } else if response.raw.longer_than_preview() {
                     " · LIMITED"
                 } else {
                     ""
                 }
             )
+        } else if let Some(flight) = &self.flight
+            && flight.key == self.slots[self.current].key
+        {
+            format!(" {} · {} ", self.view.label, flight.describe())
         } else {
             format!(" {} ", self.view.label)
         };
@@ -417,6 +428,7 @@ impl App {
                 cells.push((label.into(), Action::ResponseTab(i), active));
             }
             cells.push(("Find ^F".into(), Action::Find, None));
+            cells.push(("Save ^O".into(), Action::SaveResponse, None));
         }
         let widths = cells
             .iter()

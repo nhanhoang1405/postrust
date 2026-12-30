@@ -2,6 +2,8 @@
 
 postrust is a terminal HTTP client for small teams working on Linux. Workspaces are plain files that can be committed to git and shared, without sharing credentials.
 
+All milestones below up to 0.4.0 are built. See [CHANGELOG.md](CHANGELOG.md) for details.
+
 ## 0.1.1: fixes
 
 - Response JSON is shown exactly as sent.

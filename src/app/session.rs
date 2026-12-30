@@ -29,6 +29,8 @@ pub(super) struct Slot {
 }
 /// Responses can hold megabytes each, so only the most recent ones are kept.
 pub(super) const KEPT_RESPONSES: usize = 20;
+/// Long ones also use up to 100 MiB of disk space each.
+pub(super) const KEPT_FILES: usize = 3;
 impl Session {
     /// Shows text that was changed outside the editors. Unchanged fields keep their undo history.
     pub(super) fn refresh(&mut self, request: &Request) {
@@ -90,6 +92,21 @@ impl App {
             && let Some(oldest) = holding.iter_mut().min_by_key(|session| session.parked)
         {
             oldest.view = View::default();
+        }
+        let mut on_disk: Vec<_> = self
+            .slots
+            .iter_mut()
+            .filter_map(|slot| slot.session.as_mut())
+            .filter(|session| session.view.response.raw.uses_disk())
+            .collect();
+        if on_disk.len() > KEPT_FILES
+            && let Some(oldest) = on_disk.iter_mut().min_by_key(|session| session.parked)
+        {
+            oldest
+                .view
+                .response
+                .raw
+                .drop_file("other large responses replaced it; send it again to save it");
         }
     }
     pub(super) fn switch_to(&mut self, index: usize) {

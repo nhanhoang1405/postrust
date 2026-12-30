@@ -1,11 +1,14 @@
 mod app;
+mod body;
 mod capture;
 mod clipboard;
 mod curl;
+mod files;
 mod http;
 mod json;
 mod launcher;
 mod model;
+mod multipart;
 mod output;
 mod secrets;
 mod store;

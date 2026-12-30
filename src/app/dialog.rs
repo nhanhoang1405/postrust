@@ -20,6 +20,10 @@ pub(super) enum DialogKind {
     ConfirmSend(String),
     /// The command without private values, shown before copying either form.
     CopyCurl(String),
+    /// Asks where to save the response body.
+    SaveResponse,
+    /// The path belongs to an existing file; the dialog that asked for it is suspended.
+    ReplaceFile(String),
     Help,
 }
 type Choices = &'static [(&'static str, char)];
@@ -27,7 +31,7 @@ impl DialogKind {
     pub(super) fn edits_text(&self) -> bool {
         matches!(
             self,
-            DialogKind::NewCollection | DialogKind::RenameCollection(_)
+            DialogKind::NewCollection | DialogKind::RenameCollection(_) | DialogKind::SaveResponse
         )
     }
     fn picks_item(&self) -> bool {
@@ -40,6 +44,7 @@ impl DialogKind {
             DialogKind::Conflict(_) => Some(&[("Reload", 'r'), ("Overwrite", 'o')]),
             DialogKind::Secrets { .. } => Some(&[("Move to Private", 'm'), ("Save anyway", 'a')]),
             DialogKind::ConfirmSend(_) => Some(&[("Send", 's')]),
+            DialogKind::ReplaceFile(_) => Some(&[("Replace", 'r')]),
             DialogKind::CopyCurl(_) => Some(&[("Without secrets", 'n'), ("With secrets", 'w')]),
             _ => None,
         }
@@ -55,6 +60,7 @@ impl DialogKind {
         match self {
             DialogKind::Delete(_) => vec!["Delete", "Cancel"],
             DialogKind::PickEnvironment => vec!["Use", "Cancel"],
+            DialogKind::SaveResponse => vec!["Save", "Cancel"],
             DialogKind::Help => vec!["Close"],
             _ => vec!["Apply", "Cancel"],
         }
@@ -100,6 +106,9 @@ impl App {
     pub(super) fn open_dialog(&mut self, kind: DialogKind) {
         let content = match &kind {
             DialogKind::RenameCollection(name) => name.clone(),
+            DialogKind::SaveResponse => {
+                files::shorten(&self.save_folder.join(&self.view.response.file_name))
+            }
             _ => String::new(),
         };
         let mut dialog = Dialog::new(kind, &content);
@@ -125,7 +134,8 @@ impl App {
             }
             // These choices can lose work or change real data, so Cancel is the default.
             DialogKind::Conflict(_) => dialog.focus = 3,
-            DialogKind::ConfirmSend(_) => dialog.focus = 2,
+            DialogKind::ConfirmSend(_) | DialogKind::ReplaceFile(_) => dialog.focus = 2,
+            DialogKind::SaveResponse => dialog.editor.move_cursor(CursorMove::End),
             DialogKind::Leave(_) | DialogKind::Secrets { .. } | DialogKind::CopyCurl(_) => {
                 dialog.focus = 1;
             }
@@ -164,6 +174,21 @@ impl App {
     }
     /// Applies the dialog, or shows it again with the reason why that failed.
     fn apply_or_reopen(&mut self, mut dialog: Dialog) {
+        if matches!(dialog.kind, DialogKind::SaveResponse) {
+            let path = value(&dialog.editor);
+            match self.save_response(&path, false) {
+                Ok(files::Written::Done(_)) => {}
+                Ok(files::Written::Exists) => {
+                    self.suspended = Some(dialog);
+                    self.open_dialog(DialogKind::ReplaceFile(path));
+                }
+                Err(error) => {
+                    dialog.fail(format!("{error:#}"));
+                    self.dialog = Some(dialog);
+                }
+            }
+            return;
+        }
         if let Err(error) = self.apply(&mut dialog, false) {
             dialog.fail(format!("Cannot apply: {error:#}"));
             self.dialog = Some(dialog);
@@ -247,7 +272,10 @@ impl App {
         if key.code == KeyCode::Esc
             || key.code == KeyCode::F(1) && matches!(dialog.kind, DialogKind::Help)
         {
-            if matches!(dialog.kind, DialogKind::Leave(_)) {
+            if matches!(
+                dialog.kind,
+                DialogKind::Leave(_) | DialogKind::ReplaceFile(_)
+            ) {
                 self.dialog = self.suspended.take();
             }
             return;
@@ -332,8 +360,12 @@ impl App {
             (DialogKind::Leave(picker), 0) => {
                 let picker = *picker;
                 if let Some(mut draft) = self.suspended.take()
-                    && (draft.kind.edits_text()
-                        || matches!(draft.kind, DialogKind::Environments(_)))
+                    && matches!(
+                        draft.kind,
+                        DialogKind::NewCollection
+                            | DialogKind::RenameCollection(_)
+                            | DialogKind::Environments(_)
+                    )
                     && let Err(error) = self.apply(&mut draft, true)
                 {
                     draft.fail(format!("Fix this before saving: {error:#}"));
@@ -370,6 +402,9 @@ impl App {
                 self.transmit();
                 Ok(())
             }
+            (DialogKind::ReplaceFile(path), 0) => self
+                .save_response(path, true)
+                .map(|_| self.suspended = None),
             _ => {
                 self.dialog = self.suspended.take();
                 Ok(())
@@ -506,6 +541,10 @@ impl App {
                     "n: Without secrets · w: With secrets · Esc: Cancel\nWithout secrets, set the $names in your shell first:\n\n{command}"
                 ),
             ),
+            DialogKind::ReplaceFile(path) => (
+                " File exists ",
+                format!("Replace this file?\n{path}\nr: Replace · Esc: Choose another name"),
+            ),
             DialogKind::ConfirmSend(target) => {
                 let (environment, _) = self.environment_name();
                 (
@@ -597,10 +636,10 @@ impl App {
                 parts[0],
             );
         } else {
-            let title = if matches!(dialog.kind, DialogKind::NewCollection) {
-                " New collection name "
-            } else {
-                " Rename collection "
+            let title = match dialog.kind {
+                DialogKind::NewCollection => " New collection name ",
+                DialogKind::SaveResponse => " Save response as ",
+                _ => " Rename collection ",
             };
             field(
                 frame,
@@ -611,8 +650,26 @@ impl App {
                 false,
             );
         }
+        let raw = &self.view.response.raw;
+        let saving = match raw.missing() {
+            Some(reason) => format!(
+                " INCOMPLETE: only {} can be saved ({reason}).",
+                size_label(raw.kept())
+            ),
+            None => format!(
+                " {}, exactly as received · Enter save · Esc cancel",
+                size_label(raw.kept())
+            ),
+        };
         let (hint, color) = if !dialog.error.is_empty() {
             (dialog.error.as_str(), DANGER)
+        } else if matches!(dialog.kind, DialogKind::SaveResponse) {
+            let color = if raw.missing().is_some() {
+                DANGER
+            } else {
+                MUTED
+            };
+            (saving.as_str(), color)
         } else if matches!(dialog.kind, DialogKind::PickEnvironment) {
             (" ↑↓ choose · Enter use · F3 edits environments", MUTED)
         } else if dialog.kind.choices().is_some() {

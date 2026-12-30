@@ -21,6 +21,7 @@ Alt+1/2/3/4/5    Params / Headers / Body / Auth / Capture
 F4 / Shift+F4    Next / previous request editor tab
 F5 / Ctrl+Enter  Send asynchronously
 Esc              Cancel running request, otherwise focus tree
+                 During a long response: stop and keep what has arrived
 Paste curl       In URL or tree: creates a request from the command
 Ctrl+E           Copy as curl, without secrets unless you ask
 
@@ -33,10 +34,18 @@ A missing field shows a warning and keeps the old value.
 
 RESPONSES
 F6               Switch response Body / Headers
+Ctrl+O           Save the complete response body to a file
 Ctrl+F           Find text; Enter / arrows move between matches
 Arrows / PgUp/Dn Scroll response (Ctrl/Alt+arrows: faster)
 Home / End       First / last response line
 Each request keeps its own response until you leave the workspace.
+
+FILE UPLOADS
+Use the header Content-Type: multipart/form-data. Body lines:
+title=Some text                Text field
+photo=@images/a.png            File, relative to the workspace file
+doc=@~/a.bin;type=text/plain   Home folder and content type
+title=\@text                   Text that starts with @
 
 CLIPBOARD
 Ctrl+C / Ctrl+V  Copy / paste in text fields
@@ -63,6 +72,7 @@ Blank lines and # comments are ignored in headers/params.
 New requests use accept: */* and Content-Type: application/json.
 HTTP errors and redirects remain inspectable. Timeout: 30 seconds.
 Response preview is capped at 2 MiB. JSON is indented, never changed.
+Up to 100 MiB of a longer response can be saved.
 History retains 50 attempts, without persisted response bodies.
 
 Ctrl+Q quits. Unsaved edits prompt Save / Discard / Cancel.

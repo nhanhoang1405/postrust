@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0 — 2026-12-30
+
+- Save a response to a file with Ctrl+O, byte for byte and without sending the request again.
+- Receive long responses completely, up to 100 MiB, while still showing a 2 MiB preview. Esc stops the transfer and keeps what has arrived.
+- Describe binary responses instead of showing unreadable characters.
+- Upload files and form fields with `Content-Type: multipart/form-data`, including in curl commands.
+- Say that a response has no body instead of asking to send the request.
+
 ## 0.3.0 — 2026-12-30
 
 - Capture values from response bodies and headers into private variables with the new Capture tab (Alt+5).

@@ -1,23 +1,29 @@
 //! The request workbench: state and the operations behind its controls.
 use crate::variables::{self, Lookup, Part};
 use crate::{
+    body::size_label,
     capture::{self, Captured, Rule},
     clipboard::TextClipboard,
-    curl,
-    http::{self, Response},
+    curl, files,
+    http::{self, Limits, Progress, Response},
     model::{HistoryEntry, METHODS, Request, SAFE_METHODS, Workspace},
+    multipart,
     output::Output,
     secrets::{self, Literal},
     store::{Saved, Store},
     ui::*,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers as M, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::{prelude::*, widgets::*};
-use ratatui_textarea::TextArea;
-use std::collections::BTreeSet;
+use ratatui_textarea::{CursorMove, TextArea};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::task::JoinHandle;
 
 mod commands;
@@ -67,6 +73,16 @@ struct Flight {
     /// Captured values go to the environment that the request was sent with.
     environment: Option<String>,
     captures: usize,
+    progress: Arc<Progress>,
+}
+impl Flight {
+    /// What the response panel says while waiting.
+    fn describe(&self) -> String {
+        match self.progress.past_preview() {
+            Some(received) => format!("Receiving {} · Esc stops", size_label(received)),
+            None => "Sending… · Esc cancels".into(),
+        }
+    }
 }
 pub struct App {
     workspace: Workspace,
@@ -88,6 +104,8 @@ pub struct App {
     /// Literal credentials the user chose to keep in the workspace file.
     accepted: BTreeSet<String>,
     find: Option<Find>,
+    /// Where the next response is saved.
+    save_folder: PathBuf,
     quit: bool,
     leave: bool,
     history_mode: bool,
@@ -128,6 +146,7 @@ impl App {
             dirty: notice.is_some(),
             accepted: BTreeSet::new(),
             find: None,
+            save_folder: std::env::current_dir().unwrap_or_default(),
             quit: false,
             leave: false,
             history_mode: false,
@@ -329,17 +348,29 @@ impl App {
     fn transmit(&mut self) {
         let request = self.draft();
         let lookup = self.workspace.lookup(self.store.private());
-        let prepared = capture::parse(&request.captures)
-            .and_then(|rules| Ok((rules, http::build(&self.client, &request, &lookup)?)));
+        let prepared = capture::parse(&request.captures).and_then(|rules| {
+            Ok((
+                rules,
+                http::build(&self.client, &request, &lookup, self.folder())?,
+            ))
+        });
         match prepared {
             Ok((rules, built)) => {
                 self.view = View {
                     label: format!("{} {}", request.method, request.name),
                     ..View::default()
                 };
+                let progress = Arc::new(Progress::default());
                 self.flight = Some(Flight {
                     captures: rules.len(),
-                    task: tokio::spawn(perform(self.client.clone(), built.request, rules)),
+                    task: tokio::spawn(perform(
+                        self.client.clone(),
+                        built.request,
+                        built.limits,
+                        progress.clone(),
+                        rules,
+                    )),
+                    progress,
                     request,
                     key: self.slots[self.current].key,
                     note: built.note,
@@ -357,6 +388,10 @@ impl App {
                 }
             }
         }
+    }
+    /// Paths of uploaded files are relative to the workspace file, so they work for everyone.
+    fn folder(&self) -> &Path {
+        self.store.path().parent().unwrap_or(Path::new("."))
     }
     /// The request that captures the first variable missing from another one.
     fn captured_by(&self, request: &Request, lookup: &Lookup) -> Option<&str> {
@@ -415,24 +450,32 @@ impl App {
         (!notes.is_empty()).then(|| notes.join(" · "))
     }
     pub async fn poll(&mut self) {
-        if !self.flight.as_ref().is_some_and(|f| f.task.is_finished()) {
+        let Some(flight) = &self.flight else {
+            return;
+        };
+        if !flight.task.is_finished() {
+            // Any other message belongs to something the user did meanwhile.
+            if flight.progress.past_preview().is_some() && self.status.starts_with("Sending…") {
+                self.status = "Receiving a large response · Esc keeps what has arrived".into();
+            }
             return;
         }
         let flight = self.flight.take().unwrap();
         let mut result = Response::default();
         let mut outcome = match flight.task.await {
             Ok(Ok((response, captured))) => {
-                let summary = format!(
-                    "{} · {} ms · {} bytes{}",
+                let mut summary = format!(
+                    "{} · {} ms · {}",
                     response.status,
                     response.elapsed_ms,
-                    response.bytes,
-                    if response.truncated {
-                        " · preview limited to 2 MiB"
-                    } else {
-                        ""
-                    }
+                    size_label(response.raw.size())
                 );
+                if response.raw.longer_than_preview() {
+                    summary += " · preview limited to 2 MiB";
+                }
+                if let Some(reason) = response.raw.missing() {
+                    summary += &format!(" · INCOMPLETE: {reason}");
+                }
                 let kept = if response.success {
                     self.keep_captured(captured, flight.environment)
                 } else {
@@ -446,7 +489,10 @@ impl App {
                 result.body = format!("Request failed: {error:#}");
                 result.body.clone()
             }
-            Err(error) => format!("Request task failed: {error}"),
+            Err(error) => {
+                result.body = format!("Request task failed: {error}");
+                result.body.clone()
+            }
         };
         if let Some(note) = flight.note {
             outcome = format!("{outcome} · {note}");
@@ -480,11 +526,13 @@ impl App {
 async fn perform(
     client: reqwest::Client,
     request: reqwest::Request,
+    limits: Limits,
+    progress: Arc<Progress>,
     rules: Vec<Rule>,
 ) -> Result<(Response, Captured)> {
-    let response = http::execute(client, request).await?;
+    let response = http::execute(client, request, limits, &progress).await?;
     let captured = if response.success {
-        capture::run(&rules, &response.header_list, &response.raw)
+        capture::run(&rules, &response.header_list, response.raw.preview())
     } else {
         Captured::default()
     };

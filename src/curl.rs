@@ -1,12 +1,14 @@
 //! Reads and writes curl commands.
 use crate::{
+    files,
     model::{METHODS, Request},
+    multipart::{self, Content},
     secrets,
     variables::{self, Lookup, Part},
 };
 use anyhow::{Context, Result, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
-use std::{iter::Peekable, str::Chars};
+use std::{iter::Peekable, path::Path, str::Chars};
 
 #[derive(Debug, PartialEq)]
 pub struct Imported {
@@ -49,7 +51,7 @@ const HARMLESS: [&str; 24] = [
 ];
 const SHORT_WITH_VALUE: &str = "AbcCdDeEFHKmoPQrtTuUwxXyYz";
 /// Options that postrust does not support but whose value must be skipped with them.
-const LONG_WITH_VALUE: [&str; 44] = [
+const LONG_WITH_VALUE: [&str; 42] = [
     "--aws-sigv4",
     "--cacert",
     "--capath",
@@ -64,8 +66,6 @@ const LONG_WITH_VALUE: [&str; 44] = [
     "--doh-url",
     "--dump-header",
     "--expect100-timeout",
-    "--form",
-    "--form-string",
     "--interface",
     "--keepalive-time",
     "--key",
@@ -108,6 +108,7 @@ pub fn import(text: &str) -> Result<Imported> {
     let mut headers: Vec<(String, String)> = vec![];
     let mut removed: Vec<String> = vec![];
     let mut data: Vec<String> = vec![];
+    let mut form: Vec<String> = vec![];
     let mut user = None;
     let (mut has_data, mut json, mut get, mut head) = (false, false, false, false);
     let mut plain = false;
@@ -206,6 +207,10 @@ pub fn import(text: &str) -> Result<Imported> {
                     data.push(content);
                 }
             }
+            "-F" | "--form" | "--form-string" => match form_line(&name, &value()?) {
+                Ok(line) => form.push(line),
+                Err(reason) => skipped.push(format!("{name} {reason}")),
+            },
             _ => {
                 let takes_value = LONG_WITH_VALUE.contains(&name.as_str())
                     || name.len() == 2 && SHORT_WITH_VALUE.contains(&name[1..]);
@@ -224,6 +229,9 @@ pub fn import(text: &str) -> Result<Imported> {
     if !request.url.contains("://") && !request.url.starts_with("{{") {
         request.url = format!("http://{}", request.url);
     }
+    if !form.is_empty() && has_data {
+        bail!("-d and -F cannot be combined");
+    }
     // `--json` pieces are concatenated; form pieces are joined like a query.
     let body = data.join(if json { "" } else { "&" });
     if get && !body.is_empty() {
@@ -232,8 +240,13 @@ pub fn import(text: &str) -> Result<Imported> {
     } else {
         request.body = body;
     }
+    if !form.is_empty() {
+        request.body = form.join("\n");
+        headers.retain(|(key, _)| !key.eq_ignore_ascii_case("content-type"));
+        headers.push(("Content-Type".into(), "multipart/form-data".into()));
+    }
     let method = method.unwrap_or_else(|| {
-        let method = match (head, has_data && !get) {
+        let method = match (head, has_data && !get || !form.is_empty()) {
             (true, _) => "HEAD",
             (_, true) => "POST",
             _ => "GET",
@@ -300,6 +313,35 @@ pub fn import(text: &str) -> Result<Imported> {
         .join("\n");
     request.name = name_for(&request.url);
     Ok(Imported { request, skipped })
+}
+/// Converts a form option to a line of the body, or explains why that is not possible.
+fn form_line(option: &str, field: &str) -> Result<String, String> {
+    let (name, value) = field
+        .split_once('=')
+        .ok_or_else(|| format!("{field} (without =)"))?;
+    let line = if option == "--form-string" || !value.starts_with(['@', '<', '"']) {
+        if option != "--form-string" && value.contains(";type=") {
+            return Err(format!("{name} (text with a type)"));
+        }
+        let escape = if value.trim_start().starts_with(['@', '\\']) {
+            "\\"
+        } else {
+            ""
+        };
+        format!("{name}={escape}{value}")
+    } else if value.starts_with('@') && value != "@-" {
+        format!("{name}={value}")
+    } else {
+        return Err(format!("{name} (only text and @files are supported)"));
+    };
+    if line.contains(['\n', '\r']) {
+        return Err(format!("{name} (text with line breaks)"));
+    }
+    match multipart::parse(&line) {
+        Ok(fields) if fields.len() == 1 => Ok(line),
+        Ok(_) => Err(format!("{name} (name starts with #)")),
+        Err(error) => Err(format!("{name} ({:#})", error.root_cause())),
+    }
 }
 /// Names a request after its path, or its host when there is none.
 fn name_for(url: &str) -> String {
@@ -519,8 +561,9 @@ enum Piece {
     Shell(String),
 }
 /// Writes a request as a command for a POSIX shell. Without `reveal`, private
-/// values and typed credentials become shell variables.
-pub fn export(request: &Request, lookup: &Lookup, reveal: bool) -> Result<String> {
+/// values and typed credentials become shell variables. Relative paths of uploaded
+/// files start at `folder`.
+pub fn export(request: &Request, lookup: &Lookup, reveal: bool, folder: &Path) -> Result<String> {
     let mut request = request.clone();
     let mut hidden: Vec<(String, String)> = vec![];
     if !reveal {
@@ -579,6 +622,7 @@ pub fn export(request: &Request, lookup: &Lookup, reveal: bool) -> Result<String
     )?;
     let mut arguments = vec!["curl".to_string()];
     let body = pieces(&request.body)?;
+    let is_form = multipart::is_form_request(&request.headers) && !body.is_empty();
     match (request.method.as_str(), body.is_empty()) {
         ("GET", true) | ("POST", false) => {}
         ("HEAD", true) => arguments.push("--head".into()),
@@ -590,7 +634,10 @@ pub fn export(request: &Request, lookup: &Lookup, reveal: bool) -> Result<String
     }
     arguments.push(quote(&url));
     for (name, value) in &headers {
-        if !bearer.is_empty() && named(name, "authorization") {
+        if !bearer.is_empty() && named(name, "authorization")
+            // curl adds the type together with the boundary.
+            || is_form && named(name, "content-type")
+        {
             continue;
         }
         let mut header = name.clone();
@@ -605,7 +652,36 @@ pub fn export(request: &Request, lookup: &Lookup, reveal: bool) -> Result<String
         header.extend(bearer);
         arguments.push(format!("-H {}", quote(&header)));
     }
-    if !body.is_empty() {
+    if is_form {
+        for field in multipart::parse(&request.body)? {
+            let mut argument = pieces(field.name)?;
+            match field.content {
+                Content::Text(text) => {
+                    argument.push(Piece::Text("=".into()));
+                    argument.extend(pieces(text)?);
+                    arguments.push(format!("--form-string {}", quote(&argument)));
+                }
+                Content::File {
+                    path,
+                    kind,
+                    filename,
+                } => {
+                    argument.push(Piece::Text("=@\"".into()));
+                    argument.extend(export_path(pieces(&path)?, folder)?);
+                    argument.push(Piece::Text("\";type=".into()));
+                    argument.extend(match kind {
+                        Some(kind) => pieces(kind)?,
+                        None => vec![Piece::Text(multipart::guess_type(Path::new(&path)))],
+                    });
+                    if let Some(filename) = filename {
+                        argument.push(Piece::Text(";filename=".into()));
+                        argument.extend(pieces(filename)?);
+                    }
+                    arguments.push(format!("-F {}", quote(&argument)));
+                }
+            }
+        }
+    } else if !body.is_empty() {
         if !has("content-type") {
             // Keeps curl from adding its form type.
             arguments.push("-H 'Content-Type:'".into());
@@ -624,6 +700,22 @@ pub fn export(request: &Request, lookup: &Lookup, reveal: bool) -> Result<String
             .map(|argument| format!(" \\\n  {argument}"))
             .collect::<String>()
     ))
+}
+/// A path for use inside double quotes. It is absolute when all of it is known.
+fn export_path(path: Vec<Piece>, folder: &Path) -> Result<Vec<Piece>> {
+    let path = if path.iter().all(|piece| matches!(piece, Piece::Text(_))) {
+        let path = files::expand(&known(&path), folder)?;
+        vec![Piece::Text(path.to_string_lossy().into_owned())]
+    } else {
+        path
+    };
+    Ok(path
+        .into_iter()
+        .map(|piece| match piece {
+            Piece::Text(text) => Piece::Text(text.replace('\\', "\\\\").replace('"', "\\\"")),
+            shell => shell,
+        })
+        .collect())
 }
 fn export_url(
     template: &[Piece],
@@ -736,6 +828,9 @@ fn quote(pieces: &[Piece]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn export(request: &Request, lookup: &Lookup, reveal: bool) -> Result<String> {
+        super::export(request, lookup, reveal, Path::new("/work"))
+    }
     fn imported(command: &str) -> Request {
         let imported = import(command).unwrap();
         assert_eq!(imported.skipped, [""; 0], "{command}");
@@ -928,5 +1023,43 @@ line 2'"#
         assert!(export(&undefined, &Lookup::default(), true).is_err());
         let command = export(&undefined, &Lookup::default(), false).unwrap();
         assert!(command.starts_with("curl \"$nope\"'/x'"), "{command}");
+    }
+    #[test]
+    fn forms_survive_a_round_trip() {
+        let request = Request {
+            method: "POST".into(),
+            url: "http://x/up".into(),
+            headers: "accept: */*\nContent-Type: multipart/form-data".into(),
+            body: "note=it's; {{page}} \nat=\\@me\ntoken={{token}}\nfile=@a \"b.png\ndoc=@/d;x;type=text/x".into(),
+            ..Request::default()
+        };
+        let request = Request {
+            body: request.body.replace("@/d;x;", "@\"/d;x\";filename=y;"),
+            ..request
+        };
+        let command = export(&request, &lookup(), false).unwrap();
+        assert_eq!(
+            command,
+            r#"curl 'http://x/up' \
+  -H 'accept: */*' \
+  --form-string 'note=it'\''s; 1 ' \
+  --form-string 'at=@me' \
+  --form-string 'token='"$token" \
+  -F 'file=@"/work/a \"b.png";type=image/png' \
+  -F 'doc=@"/d;x";type=text/x;filename=y'"#
+        );
+        let back = imported(&command);
+        assert_eq!(back.method, "POST");
+        assert_eq!(back.headers, request.headers);
+        assert_eq!(
+            back.body,
+            "note=it's; 1 \nat=\\@me\ntoken={{token}}\nfile=@\"/work/a \\\"b.png\";type=image/png\ndoc=@\"/d;x\";type=text/x;filename=y"
+        );
+        let imported =
+            import("curl x -F a=1 -F 'b=<f' -F $'c=1\\n2' -F 'd=1;type=x/y' -F e=@- -F bad")
+                .unwrap();
+        assert_eq!(imported.request.body, "a=1");
+        assert_eq!(imported.skipped.len(), 5, "{:?}", imported.skipped);
+        assert!(import("curl x -F a=1 -d b").is_err());
     }
 }

@@ -21,6 +21,9 @@ impl Default for Output {
             searches: Default::default(),
         };
         output.set("", "");
+        for pane in &mut output.panes {
+            pane.set_placeholder_text("Send a request to inspect its response.");
+        }
         output
     }
 }
@@ -28,9 +31,8 @@ impl Output {
     pub fn set(&mut self, body: &str, headers: &str) {
         self.panes = [text(body), text(headers)];
         self.searches = Default::default();
-        for pane in &mut self.panes {
-            pane.set_placeholder_text("Send a request to inspect its response.");
-        }
+        self.panes[0].set_placeholder_text("The response has no body.");
+        self.panes[1].set_placeholder_text("There are no headers to show.");
     }
     pub fn copy(&self, tab: usize) -> String {
         copied(&self.panes[tab])

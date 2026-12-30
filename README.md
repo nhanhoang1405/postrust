@@ -26,7 +26,7 @@ cargo install --path . --locked
 postrust
 ```
 
-The current version is **0.3.0**. See [CHANGELOG.md](CHANGELOG.md) for release notes and [ROADMAP.md](ROADMAP.md) for plans, including what postrust will not do. The crate is not published to crates.io.
+The current version is **0.4.0**. See [CHANGELOG.md](CHANGELOG.md) for release notes and [ROADMAP.md](ROADMAP.md) for plans, including what postrust will not do. The crate is not published to crates.io.
 
 ## Workspaces
 
@@ -125,14 +125,34 @@ Click Method or use arrows while it is focused to choose GET, POST, PUT, PATCH, 
 
 - **Params:** one `key=value` per line. Keys and values are URL encoded; existing URL parameters and repeated keys are retained.
 - **Headers:** one `Name: value` per line. New requests start with `accept: */*` and `Content-Type: application/json`. Blank lines and `#` comments are ignored in both Params and Headers.
-- **Body:** raw multiline text. JSON Content-Type is supplied by default; change it in Headers for other body formats. URL-encoded form text works with the corresponding Content-Type.
+- **Body:** raw multiline text. JSON Content-Type is supplied by default; change it in Headers for other body formats. URL-encoded form text works with the corresponding Content-Type. For file uploads, see [Uploading files](#uploading-files).
 - **Auth:** a masked bearer token, optionally `{{token}}`. Other authentication headers can be entered in Headers; basic credentials can be supplied in the URL. A token in Auth replaces both, so only one `Authorization` header is ever sent; the status line says when that happens.
 
-**F5 / Send F5** sends asynchronously. The UI stays responsive; Esc cancels an in-flight request. Responses show status, duration, size, indented JSON or text, and a separate Headers tab. Indentation never changes the data: key order, numbers and duplicate keys appear exactly as the server sent them. HTTP errors such as 400/500 and redirects remain inspectable. Redirects are not automatically followed. Requests time out after 30 seconds with a 10-second connection timeout. TLS certificate verification is enabled.
+**F5 / Send F5** sends asynchronously. The UI stays responsive; Esc cancels an in-flight request. Responses show status, duration, size, indented JSON or text, and a separate Headers tab. Indentation never changes the data: key order, numbers and duplicate keys appear exactly as the server sent them. HTTP errors such as 400/500 and redirects remain inspectable. Redirects are not automatically followed. Requests time out after 30 seconds with a 10-second connection timeout; uploads and the rest of a long response get up to 5 minutes. TLS certificate verification is enabled.
 
-Responses retain up to **2 MiB** after decompression and label truncated previews. Non-UTF-8 text uses replacement characters. The response viewer supports vertical and horizontal scrolling. **Ctrl+F** finds plain text in the body or headers on screen, ignoring case; Enter or Down goes to the next match, Shift+Enter or Up to the previous one. It searches the 2 MiB preview.
+The response panel shows up to **2 MiB** after decompression and labels longer responses as limited; the whole response can still be saved. Non-UTF-8 text uses replacement characters, and binary data is described instead of shown. The response viewer supports vertical and horizontal scrolling. **Ctrl+F** finds plain text in the body or headers on screen, ignoring case; Enter or Down goes to the next match, Shift+Enter or Up to the previous one. It searches the 2 MiB preview.
 
 **History** / F8 shows the last 50 completed attempts, including network failures. A click or the arrows select an attempt and show its result; Enter restores it as a new request. History saves itself, and response bodies are not kept in it.
+
+### Saving a response
+
+**Ctrl+O** or **Save ^O** writes the response body to a file, byte for byte after decompression and without sending the request again. The dialog suggests a name from the server in the folder where postrust was started, or where you last saved. `~` works, and replacing an existing file asks first.
+
+Responses longer than 2 MiB are received completely, up to **100 MiB**, into a private temporary file that disappears with the response. While that happens, Esc stops the transfer and keeps what has arrived. If any part is missing, the status line, the panel and the save dialog say `INCOMPLETE`. The three most recent large responses that are not on screen can be saved; older ones keep their preview only.
+
+### Uploading files
+
+Set `Content-Type: multipart/form-data` in Headers. The Body tab then holds one form field per line:
+
+```text
+title=Holiday photo
+photo=@images/beach.png
+report=@~/Documents/report.bin;type=application/pdf;filename=summary.pdf
+```
+
+`@` marks a file. Relative paths start at the folder of the workspace file, so they also work for teammates; `~` is your home folder. Quote a path that contains `;`, as in `@"a;b.txt"`. Start a value with `\@` for text that begins with `@`. A value that comes from a variable is always text, never a file. Blank lines and `#` comments are ignored.
+
+Look at the file lines in workspaces from others before sending them, as they decide which of your files are uploaded. If the header has its own `boundary`, the body is sent exactly as written.
 
 ### Capturing values
 
@@ -151,7 +171,7 @@ When a request needs a variable that is not set, the error names the request tha
 
 ### curl
 
-**Paste a curl command** into the URL field or the tree to create a new request in the selected collection; the open request is not changed. Browsers offer this as "Copy as cURL" (choose the bash form). Shell variables such as `$token` become `{{token}}`, and a Bearer header moves to the Auth tab. Anything the request does not reproduce, such as `-k`, `-L` or `-d @file`, is listed in the status line.
+**Paste a curl command** into the URL field or the tree to create a new request in the selected collection; the open request is not changed. Browsers offer this as "Copy as cURL" (choose the bash form). Shell variables such as `$token` become `{{token}}`, and a Bearer header moves to the Auth tab. Form options (`-F`) become lines in the Body tab. Anything the request does not reproduce, such as `-k`, `-L` or `-d @file`, is listed in the status line.
 
 **Ctrl+E** copies the open request as a curl command for Linux shells. If it uses private values, postrust asks which form to copy:
 
@@ -177,6 +197,7 @@ When a request needs a variable that is not set, the error names the request tha
 | Ctrl+G | New collection |
 | Ctrl+N / Ctrl+D | New / duplicate request |
 | Ctrl+E | Copy the request as a curl command |
+| Ctrl+O | Save the response body to a file |
 | Ctrl+S | Save workspace |
 | Ctrl+C / Ctrl+V | Copy / paste |
 | Ctrl+A | Select all text in editor or output |
@@ -185,7 +206,7 @@ When a request needs a variable that is not set, the error names the request tha
 | Arrows / PageUp / PageDown | Move through response text |
 | Ctrl/Alt+arrows in response | Scroll faster |
 | Home / End in response | First / last response line |
-| Esc | Cancel request, close dialog, or focus tree |
+| Esc | Cancel request, stop a long response, close dialog, or focus tree |
 | F1 | Help |
 | Ctrl+Q | Quit, with an unsaved-change prompt when needed |
 
@@ -217,13 +238,14 @@ python3 scripts/smoke_tui.py
 python3 scripts/smoke_workspaces.py
 python3 scripts/smoke_sharing.py
 python3 scripts/smoke_transfer.py
+python3 scripts/smoke_files.py
 ```
 
 Layout tests render controls at 72×26, 80×26, 100×30, 120×40, and 160×48, checking complete labels, aligned controls, and non-overlapping hit areas. Text screen captures are written to `target/ui-review/` for inspection.
 
-The smoke tests use real Unix pseudo-terminals and isolated config directories, and can run at the same time. The HTTP test uses a local server to verify sending, auth, body, params, clipboard, Unicode, history and persistence. The workspace test creates and reopens two workspaces, checks environment isolation, and manages collections and requests through mouse and keyboard events. The sharing test upgrades a workspace that contains credentials and checks that none of them reach the shared file. The transfer test imports a curl command, captures a token, and runs the exported commands with the real `curl` to compare what the server receives.
+The smoke tests use real Unix pseudo-terminals and isolated config directories, and can run at the same time. The HTTP test uses a local server to verify sending, auth, body, params, clipboard, Unicode, history and persistence. The workspace test creates and reopens two workspaces, checks environment isolation, and manages collections and requests through mouse and keyboard events. The sharing test upgrades a workspace that contains credentials and checks that none of them reach the shared file. The transfer test imports a curl command, captures a token, and runs the exported commands with the real `curl` to compare what the server receives. The files test saves a 6 MiB binary response, stops a transfer, and compares a form upload with the one that `curl` sends.
 
-GitHub Actions runs these checks and verifies the declared Rust 1.88 minimum. Pushing a tag such as `v0.3.0` that matches the version in Cargo.toml builds a Linux binary and publishes a GitHub release. The package can be verified locally with `cargo package --locked`.
+GitHub Actions runs these checks and verifies the declared Rust 1.88 minimum. Pushing a tag such as `v0.4.0` that matches the version in Cargo.toml builds a Linux binary and publishes a GitHub release. The package can be verified locally with `cargo package --locked`.
 
 ## Code layout
 
@@ -233,7 +255,7 @@ GitHub Actions runs these checks and verifies the declared Rust 1.88 minimum. Pu
 - `src/app/session.rs`: editors and responses kept per request.
 - `src/app/environments.rs`: the F3 dialog.
 - `src/app/credentials.rs`: moving typed credentials to private variables.
-- `src/app/commands.rs`: curl import and copying.
+- `src/app/commands.rs`: curl import and copying, and saving responses.
 - `src/app/tree.rs`, `dialog.rs`, `find.rs`, `input.rs`, `draw.rs`: collection tree, other dialogs, find bar, keyboard and mouse routing, and rendering.
 - `src/ui.rs`: shared controls, styling, text editing and cursor mapping.
 - `src/output.rs`: read-only response selection, searching, copying and scrolling.
@@ -241,6 +263,9 @@ GitHub Actions runs these checks and verifies the declared Rust 1.88 minimum. Pu
 - `src/store.rs`: workspace and private files, conflict detection and upgrades.
 - `src/variables.rs`: variable lookup and substitution.
 - `src/secrets.rs`: finding credentials typed into requests.
+- `src/body.rs`: response previews and the temporary copies of long responses.
+- `src/files.rs`: paths, suggested names and saving responses.
+- `src/multipart.rs`: form uploads.
 - `src/capture.rs`: rules that copy response values into variables.
 - `src/curl.rs`: reading and writing curl commands.
 - `src/http.rs`: request building, transport and response limits.

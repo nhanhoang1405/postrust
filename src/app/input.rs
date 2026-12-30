@@ -18,6 +18,7 @@ pub(super) enum Action {
     RequestTab(usize),
     ResponseTab(usize),
     Find,
+    SaveResponse,
     Curl,
 }
 impl App {
@@ -70,6 +71,7 @@ impl App {
             KeyCode::F(9) => self.open_dialog(DialogKind::PickEnvironment),
             KeyCode::Char('f') if ctrl => self.open_find(),
             KeyCode::Char('e') if ctrl => self.copy_as_curl(),
+            KeyCode::Char('o') if ctrl => self.open_save_response(),
             KeyCode::Char('s') if ctrl => {
                 let _ = self.save(None);
             }
@@ -113,9 +115,14 @@ impl App {
                 };
             }
             KeyCode::Esc => {
-                if let Some(flight) = self.flight.take() {
+                if let Some(flight) = self
+                    .flight
+                    .take_if(|flight| flight.progress.past_preview().is_none())
+                {
                     flight.task.abort();
                     self.status = "Request cancelled".into();
+                } else if let Some(flight) = &self.flight {
+                    flight.progress.stop();
                 } else if self.focus == Focus::Find {
                     self.close_find();
                 } else {
@@ -244,6 +251,7 @@ impl App {
                 self.focus = Focus::Editor;
             }
             Action::Find => self.open_find(),
+            Action::SaveResponse => self.open_save_response(),
             Action::Curl => self.copy_as_curl(),
             Action::ResponseTab(index) => {
                 self.response_tab = index;

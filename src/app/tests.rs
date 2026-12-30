@@ -1,4 +1,8 @@
-use super::{environments::Part, session::KEPT_RESPONSES, *};
+use super::{
+    environments::Part,
+    session::{KEPT_FILES, KEPT_RESPONSES},
+    *,
+};
 fn sample() -> App {
     App::new(
         Workspace {
@@ -99,6 +103,7 @@ fn rendered_controls_fit_and_remain_aligned_at_supported_terminal_sizes() {
             },
             if width >= 100 { "curl ^E" } else { "Capture" },
             "Find ^F",
+            "Save ^O",
             "Env F9",
         ] {
             assert!(
@@ -150,7 +155,11 @@ fn rendered_controls_fit_and_remain_aligned_at_supported_terminal_sizes() {
                     assert_eq!(buffer[(rect.x, rect.bottom() - 1)].symbol(), "└");
                     assert_centered_label(buffer, rect.inner(Margin::new(1, 1)));
                 }
-                Action::RequestTab(_) | Action::ResponseTab(_) | Action::Find | Action::Curl => {
+                Action::RequestTab(_)
+                | Action::ResponseTab(_)
+                | Action::Find
+                | Action::SaveResponse
+                | Action::Curl => {
                     assert_centered_label(buffer, *rect);
                 }
                 Action::PickEnvironment => assert_eq!((rect.y, rect.right()), (0, width)),
@@ -1211,4 +1220,158 @@ fn copying_as_curl_hides_secrets_unless_asked() {
     key(&mut app, KeyCode::Char('w'));
     assert!(app.clipboard.paste().unwrap().contains("Bearer SECRET"));
     assert!(app.status.contains("with secrets"));
+}
+/// Gives the request on screen a response with this body.
+fn respond(app: &mut App, bytes: &[u8]) {
+    let response = &mut app.view.response;
+    *response = Response {
+        status: "200 OK".into(),
+        file_name: "data.bin".into(),
+        body: "shown".into(),
+        ..Response::default()
+    };
+    response.raw.push(bytes, u64::MAX);
+}
+#[test]
+fn responses_are_saved_exactly_and_replacing_asks_first() {
+    let folder = tempfile::tempdir().unwrap();
+    let (mut app, dir) = stored("save-response");
+    app.save_folder = folder.path().into();
+    ctrl(&mut app, 'o');
+    assert!(app.dialog.is_none() && app.status.contains("No response"));
+    respond(&mut app, &[]);
+    ctrl(&mut app, 'o');
+    assert!(app.dialog.is_none() && app.status.contains("no body"));
+    respond(&mut app, &[0, 255, 13, 10]);
+    ctrl(&mut app, 'o');
+    let path = folder.path().join("data.bin");
+    let suggested = value(&app.dialog.as_ref().unwrap().editor);
+    assert_eq!(files::expand(&suggested, folder.path()).unwrap(), path);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(std::fs::read(&path).unwrap(), [0, 255, 13, 10]);
+    assert!(
+        app.status.starts_with("Saved 4 bytes to "),
+        "{}",
+        app.status
+    );
+    assert!(!app.dirty);
+    respond(&mut app, b"new");
+    ctrl(&mut app, 'o');
+    key(&mut app, KeyCode::Enter);
+    let kind = |app: &App| match app.dialog.as_ref().map(|d| &d.kind) {
+        Some(DialogKind::SaveResponse) => "save",
+        Some(DialogKind::ReplaceFile(_)) => "replace",
+        _ => "none",
+    };
+    // Cancel is the default and goes back to the name.
+    for back in [KeyCode::Enter, KeyCode::Esc] {
+        assert_eq!(kind(&app), "replace");
+        key(&mut app, back);
+        assert_eq!(kind(&app), "save");
+        key(&mut app, KeyCode::Enter);
+    }
+    assert_eq!(std::fs::read(&path).unwrap().len(), 4);
+    key(&mut app, KeyCode::Char('r'));
+    assert_eq!(kind(&app), "none");
+    assert!(app.suspended.is_none());
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    ctrl(&mut app, 'o');
+    app.dialog.as_mut().unwrap().editor = text("missing/x");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(kind(&app), "save");
+    assert!(
+        app.dialog
+            .as_ref()
+            .unwrap()
+            .error
+            .contains("does not exist")
+    );
+    // Leaving does not save files.
+    app.dirty = true;
+    app.dialog.as_mut().unwrap().editor = text("other");
+    app.request_leave(true);
+    key(&mut app, KeyCode::Char('s'));
+    assert!(app.should_leave());
+    assert!(!folder.path().join("other").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[test]
+fn incomplete_responses_say_so_before_and_after_saving() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = sample();
+    app.save_folder = folder.path().into();
+    respond(&mut app, b"part");
+    app.view.response.raw.mark_missing("stopped");
+    ctrl(&mut app, 'o');
+    for (width, height) in [(72, 26), (120, 40)] {
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let screen = snapshot(&terminal);
+        std::fs::create_dir_all("target/ui-review").unwrap();
+        std::fs::write(
+            format!("target/ui-review/save-{width}x{height}.txt"),
+            &screen,
+        )
+        .unwrap();
+        for label in ["Save response as", "INCOMPLETE: only 4 bytes", "stopped"] {
+            assert!(screen.contains(label), "Missing {label}:\n{screen}");
+        }
+    }
+    key(&mut app, KeyCode::Enter);
+    assert!(
+        app.status.ends_with("INCOMPLETE: stopped"),
+        "{}",
+        app.status
+    );
+}
+#[test]
+fn only_the_latest_large_responses_stay_on_disk() {
+    let mut app = sample();
+    let large = vec![b'x'; crate::body::PREVIEW + 1];
+    for index in 0..KEPT_FILES + 2 {
+        app.add_request(Request {
+            name: format!("Large {index}"),
+            collection: "Accounts".into(),
+            ..Request::default()
+        });
+        respond(&mut app, &large);
+    }
+    app.add_request(Request::default());
+    let on_disk: Vec<_> = app
+        .slots
+        .iter()
+        .filter_map(|slot| slot.session.as_ref())
+        .filter(|session| session.view.response.raw.size() > 0)
+        .map(|session| session.view.response.raw.uses_disk())
+        .collect();
+    assert_eq!(on_disk, [false, false, true, true, true]);
+    let first = app.slots.len() - KEPT_FILES - 3;
+    app.select_request(first);
+    assert!(
+        app.view
+            .response
+            .raw
+            .missing()
+            .unwrap()
+            .contains("send it again")
+    );
+}
+#[test]
+fn form_requests_explain_the_body_and_use_the_workspace_folder() {
+    let (mut app, dir) = stored("form");
+    app.tab = 2;
+    app.fields[4] = text("Content-Type: multipart/form-data");
+    app.fields[5] = text("file=@notes.txt");
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(72, 26)).unwrap();
+    terminal.draw(|f| app.draw(f)).unwrap();
+    assert!(snapshot(&terminal).contains("Body · form: name=value or name=@file"));
+    app.send();
+    assert!(app.flight.is_none());
+    assert!(app.status.contains("notes.txt"), "{}", app.status);
+    std::fs::write(app.folder().join("notes.txt"), "x").unwrap();
+    let request = app.draft();
+    let lookup = app.workspace.lookup(app.store.private());
+    assert!(http::build(&app.client, &request, &lookup, app.folder()).is_ok());
+    std::fs::remove_dir_all(dir).unwrap();
 }

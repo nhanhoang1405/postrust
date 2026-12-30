@@ -3,8 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::SystemTime,
 };
 
 pub const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
@@ -101,9 +103,8 @@ impl Default for Workspace {
     }
 }
 impl Workspace {
-    pub fn load(path: &Path) -> Result<Self> {
-        let bytes = fs::read(path).context("Cannot open workspace file")?;
-        let mut data: serde_json::Value = serde_json::from_slice(&bytes)
+    fn parse(bytes: &[u8], path: &Path) -> Result<Self> {
+        let mut data: serde_json::Value = serde_json::from_slice(bytes)
             .context("Invalid workspace JSON; original file has not been changed")?;
         match data.get("version").and_then(|v| v.as_u64()).unwrap_or(1) {
             1 => {
@@ -201,53 +202,104 @@ impl Workspace {
         }
         Ok(())
     }
-    pub fn delete_collection(&mut self, name: &str) {
-        self.collections.retain(|n| n != name);
-        self.requests.retain(|r| r.collection != name);
+}
+/// A workspace on disk, remembering the contents last seen there so that a save
+/// never silently replaces somebody else's changes.
+#[derive(Debug)]
+pub struct WorkspaceFile {
+    path: PathBuf,
+    seen: Option<Vec<u8>>,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Saved {
+    Written,
+    ChangedOnDisk,
+}
+impl WorkspaceFile {
+    pub fn create(workspace: &Workspace, path: &Path) -> Result<Self> {
+        create_parent(path)?;
+        let bytes = serde_json::to_vec_pretty(workspace)?;
+        private_write(path, &bytes)?;
+        Ok(Self {
+            path: fs::canonicalize(path)?,
+            seen: Some(bytes),
+        })
     }
-    pub fn create(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
-        }
-        private_write(path, &serde_json::to_vec_pretty(self)?)
+    pub fn open(path: &Path) -> Result<(Workspace, Self)> {
+        let bytes = fs::read(path).context("Cannot open workspace file")?;
+        let workspace = Workspace::parse(&bytes, path)?;
+        Ok((
+            workspace,
+            Self {
+                path: fs::canonicalize(path)?,
+                seen: Some(bytes),
+            },
+        ))
     }
-    pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
+    #[cfg(test)]
+    pub fn unsaved(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            seen: None,
         }
-        if let Ok(bytes) = fs::read(path) {
-            let old: serde_json::Value = serde_json::from_slice(&bytes)
-                .context("Existing workspace is invalid; refusing to replace it")?;
-            if old.get("version").and_then(|v| v.as_u64()).unwrap_or(1) == 1 {
-                let backup = path.with_extension("v1-backup.json");
-                if !backup.exists() {
-                    private_write(&backup, &bytes).context("Cannot back up legacy workspace")?;
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    /// Writes the workspace. Without `overwrite`, a file that differs from the
+    /// contents last seen is left alone and reported.
+    pub fn save(&mut self, workspace: &Workspace, overwrite: bool) -> Result<Saved> {
+        create_parent(&self.path)?;
+        match fs::read(&self.path) {
+            Ok(bytes) => {
+                if !overwrite && self.seen.as_ref() != Some(&bytes) {
+                    return Ok(Saved::ChangedOnDisk);
+                }
+                let old: serde_json::Value = serde_json::from_slice(&bytes)
+                    .context("Existing workspace is invalid; refusing to replace it")?;
+                if old.get("version").and_then(|v| v.as_u64()).unwrap_or(1) == 1 {
+                    let backup = self.path.with_extension("v1-backup.json");
+                    if !backup.exists() {
+                        private_write(&backup, &bytes)
+                            .context("Cannot back up legacy workspace")?;
+                    }
                 }
             }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("Cannot check the existing workspace"),
         }
-        let temporary = path.with_extension("json.tmp");
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&temporary)
-            .context("Cannot create workspace temporary file")?;
-        let result = (|| -> Result<()> {
-            file.write_all(&serde_json::to_vec_pretty(self)?)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temporary, path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result.context("Could not save workspace")
+        let bytes = serde_json::to_vec_pretty(workspace)?;
+        atomic_write(&self.path, &bytes).context("Could not save workspace")?;
+        self.seen = Some(bytes);
+        Ok(Saved::Written)
     }
+}
+fn create_parent(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+/// Replaces a file in one step. The temporary name is unique, so a leftover from
+/// an interrupted save cannot block later ones.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().context("Path has no file name")?;
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temporary = path.with_file_name(format!(
+        ".{}.{}-{nanos}-{}.tmp",
+        name.to_string_lossy(),
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = private_write(&temporary, bytes).and_then(|()| Ok(fs::rename(&temporary, path)?));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 pub fn config_dir() -> Result<PathBuf> {
     Ok(directories::ProjectDirs::from("", "", "postrust")
@@ -274,6 +326,9 @@ pub fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn load(path: &Path) -> Result<Workspace> {
+        Ok(WorkspaceFile::open(path)?.0)
+    }
     fn directory(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("postrust-{name}-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -306,25 +361,17 @@ mod tests {
         let b = dir.join("b.json");
         let mut first = Workspace::default();
         first.environment.0.insert("token".into(), "first".into());
-        first.create(&a).unwrap();
+        WorkspaceFile::create(&first, &a).unwrap();
         let mut second = Workspace::default();
         second.environment.0.insert("token".into(), "second".into());
-        second.create(&b).unwrap();
-        assert!(second.create(&a).is_err());
+        WorkspaceFile::create(&second, &b).unwrap();
+        assert!(WorkspaceFile::create(&second, &a).is_err());
         assert_eq!(
-            Workspace::load(&a)
-                .unwrap()
-                .environment
-                .resolve("{{token}}")
-                .unwrap(),
+            load(&a).unwrap().environment.resolve("{{token}}").unwrap(),
             "first"
         );
         assert_eq!(
-            Workspace::load(&b)
-                .unwrap()
-                .environment
-                .resolve("{{token}}")
-                .unwrap(),
+            load(&b).unwrap().environment.resolve("{{token}}").unwrap(),
             "second"
         );
         fs::remove_dir_all(dir).unwrap();
@@ -335,19 +382,19 @@ mod tests {
         let path = dir.join("legacy.json");
         let source = r#"{"version":1,"requests":[{"collection":"API","name":"Echo"}],"environments":{"active":"Staging","profiles":{"Local":{"token":"local"},"Staging":{"token":"staging"}}}}"#;
         fs::write(&path, source).unwrap();
-        let workspace = Workspace::load(&path).unwrap();
+        let (workspace, mut file) = WorkspaceFile::open(&path).unwrap();
         assert_eq!(
             workspace.environment.resolve("{{token}}").unwrap(),
             "staging"
         );
         assert!(workspace.collections.contains(&"API".into()));
         assert_eq!(fs::read_to_string(&path).unwrap(), source);
-        workspace.save(&path).unwrap();
+        assert_eq!(file.save(&workspace, false).unwrap(), Saved::Written);
         assert_eq!(
             fs::read_to_string(path.with_extension("v1-backup.json")).unwrap(),
             source
         );
-        assert_eq!(Workspace::load(&path).unwrap().version, 2);
+        assert_eq!(load(&path).unwrap().version, 2);
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
@@ -361,8 +408,6 @@ mod tests {
         });
         workspace.rename_collection("Empty", "Renamed").unwrap();
         assert_eq!(workspace.requests[0].collection, "Renamed");
-        workspace.delete_collection("Renamed");
-        assert!(workspace.requests.is_empty());
     }
     #[test]
     fn workspace_roundtrip_is_private_and_invalid_files_are_preserved() {
@@ -373,8 +418,9 @@ mod tests {
             body: "你好\n🌍".into(),
             ..Request::default()
         });
-        workspace.save(&path).unwrap();
-        assert_eq!(Workspace::load(&path).unwrap().requests, workspace.requests);
+        let mut file = WorkspaceFile::unsaved(&path);
+        assert_eq!(file.save(&workspace, false).unwrap(), Saved::Written);
+        assert_eq!(load(&path).unwrap().requests, workspace.requests);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -384,9 +430,45 @@ mod tests {
             );
         }
         fs::write(&path, "invalid").unwrap();
-        assert!(Workspace::load(&path).is_err());
-        assert!(workspace.save(&path).is_err());
+        assert!(load(&path).is_err());
+        assert_eq!(file.save(&workspace, false).unwrap(), Saved::ChangedOnDisk);
+        assert!(file.save(&workspace, true).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "invalid");
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn saving_reports_changes_made_by_others_and_overwrites_only_when_asked() {
+        let dir = directory("conflict");
+        let path = dir.join("workspace.json");
+        WorkspaceFile::create(&Workspace::default(), &path).unwrap();
+        let (mut first, mut first_file) = WorkspaceFile::open(&path).unwrap();
+        let (mut second, mut second_file) = WorkspaceFile::open(&path).unwrap();
+        first.add_collection("First").unwrap();
+        second.add_collection("Second").unwrap();
+        assert_eq!(first_file.save(&first, false).unwrap(), Saved::Written);
+        assert_eq!(
+            second_file.save(&second, false).unwrap(),
+            Saved::ChangedOnDisk
+        );
+        assert!(load(&path).unwrap().collections.contains(&"First".into()));
+        assert_eq!(second_file.save(&second, true).unwrap(), Saved::Written);
+        assert!(load(&path).unwrap().collections.contains(&"Second".into()));
+        assert_eq!(second_file.save(&second, false).unwrap(), Saved::Written);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(second_file.save(&second, false).unwrap(), Saved::Written);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn leftovers_from_an_interrupted_save_do_not_block_saving() {
+        let dir = directory("leftover");
+        let path = dir.join("workspace.json");
+        fs::write(path.with_extension("json.tmp"), "partial").unwrap();
+        let mut file = WorkspaceFile::unsaved(&path);
+        assert_eq!(
+            file.save(&Workspace::default(), false).unwrap(),
+            Saved::Written
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         fs::remove_dir_all(dir).unwrap();
     }
 }

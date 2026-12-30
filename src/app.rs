@@ -1,17 +1,17 @@
 use crate::{
     clipboard::TextClipboard,
     http::{self, Response},
-    model::{Environment, HistoryEntry, METHODS, Request, Workspace},
+    model::{Environment, HistoryEntry, METHODS, Request, Saved, Workspace, WorkspaceFile},
     output::Output,
     ui::*,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers as M, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::{prelude::*, widgets::*};
 use ratatui_textarea::TextArea;
-use std::{collections::BTreeSet, path::PathBuf};
+use std::collections::BTreeSet;
 use tokio::task::JoinHandle;
 
 const TABS: [&str; 4] = ["Params", "Headers", "Body", "Auth"];
@@ -55,7 +55,25 @@ enum DialogKind {
     Move,
     Delete(Node),
     Leave(bool),
+    /// The file changed on disk; holds the pending leave request, if any.
+    Conflict(Option<bool>),
     Help,
+}
+impl DialogKind {
+    fn edits_text(&self) -> bool {
+        matches!(
+            self,
+            DialogKind::Environment | DialogKind::NewCollection | DialogKind::RenameCollection(_)
+        )
+    }
+    /// Buttons and hotkeys of dialogs that ask for a decision. Cancel follows them.
+    fn choices(&self) -> Option<&'static [(&'static str, char)]> {
+        match self {
+            DialogKind::Leave(_) => Some(&[("Save", 's'), ("Discard", 'd')]),
+            DialogKind::Conflict(_) => Some(&[("Reload", 'r'), ("Overwrite", 'o')]),
+            _ => None,
+        }
+    }
 }
 struct Dialog {
     kind: DialogKind,
@@ -82,7 +100,37 @@ impl Dialog {
 struct Flight {
     task: JoinHandle<Result<Response>>,
     request: Request,
+    key: u64,
+    note: Option<&'static str>,
 }
+/// The response panel of one request.
+struct View {
+    response: Response,
+    label: String,
+    output: Output,
+}
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            response: Response::default(),
+            label: "No request sent".into(),
+            output: Output::default(),
+        }
+    }
+}
+/// Editors (with their undo history) and response of a request that is not on screen.
+struct Session {
+    fields: Vec<TextArea<'static>>,
+    view: View,
+    parked: u64,
+}
+/// Runtime identity of a request. Slots stay parallel to `workspace.requests`.
+struct Slot {
+    key: u64,
+    session: Option<Session>,
+}
+/// Responses can hold megabytes each, so only the most recent ones are kept.
+const KEPT_RESPONSES: usize = 20;
 #[derive(Clone, Copy)]
 enum Action {
     Workspace,
@@ -101,16 +149,16 @@ enum Action {
 }
 pub struct App {
     workspace: Workspace,
-    path: PathBuf,
+    file: WorkspaceFile,
     fields: Vec<TextArea<'static>>,
+    view: View,
+    slots: Vec<Slot>,
+    ticks: u64,
     current: usize,
     method: usize,
     focus: Focus,
     tab: usize,
     response_tab: usize,
-    response: Response,
-    response_label: String,
-    output: Output,
     flight: Option<Flight>,
     client: reqwest::Client,
     clipboard: TextClipboard,
@@ -135,19 +183,19 @@ pub struct App {
     dragging: bool,
 }
 impl App {
-    pub fn new(workspace: Workspace, path: PathBuf) -> Result<Self> {
+    pub fn new(workspace: Workspace, file: WorkspaceFile) -> Result<Self> {
         let mut app = Self {
             workspace,
-            path,
+            file,
             fields: vec![],
+            view: View::default(),
+            slots: vec![],
+            ticks: 0,
             current: 0,
             method: 0,
             focus: Focus::Requests,
             tab: 1,
             response_tab: 0,
-            response: Response::default(),
-            response_label: "No request sent".into(),
-            output: Output::default(),
             flight: None,
             client: http::client()?,
             clipboard: TextClipboard::default(),
@@ -171,7 +219,10 @@ impl App {
             response_rect: Rect::default(),
             dragging: false,
         };
-        app.load_fields();
+        for _ in 0..app.workspace.requests.len() {
+            app.add_slot();
+        }
+        app.open_request(0);
         app.reveal_current();
         Ok(app)
     }
@@ -184,30 +235,91 @@ impl App {
     fn has_request(&self) -> bool {
         self.current < self.workspace.requests.len()
     }
-    fn load_fields(&mut self) {
+    fn tick(&mut self) -> u64 {
+        self.ticks += 1;
+        self.ticks
+    }
+    fn add_slot(&mut self) {
+        let key = self.tick();
+        self.slots.push(Slot { key, session: None });
+    }
+    /// Shows a request, bringing back its editors and response if it was open before.
+    fn open_request(&mut self, index: usize) {
+        self.current = index;
         let request = self
             .workspace
             .requests
-            .get(self.current)
+            .get(index)
             .cloned()
             .unwrap_or_default();
-        self.fields = [
-            &request.name,
-            &request.collection,
-            &request.url,
-            &request.params,
-            &request.headers,
-            &request.body,
-            &request.bearer,
-        ]
-        .iter()
-        .map(|s| text(s))
-        .collect();
-        self.fields[6].set_mask_char('•');
+        let session = self.slots.get_mut(index).and_then(|s| s.session.take());
+        (self.fields, self.view) = match session {
+            Some(session) => (session.fields, session.view),
+            None => (editors(&request), View::default()),
+        };
+        // A collection can be renamed while its requests are not on screen.
+        self.fields[1] = text(&request.collection);
         self.method = METHODS
             .iter()
             .position(|m| *m == request.method)
             .unwrap_or(0);
+    }
+    /// Stores the request on screen. `open_request` must follow.
+    fn park(&mut self) {
+        self.sync();
+        let session = Session {
+            fields: std::mem::take(&mut self.fields),
+            view: std::mem::take(&mut self.view),
+            parked: self.tick(),
+        };
+        if let Some(slot) = self.slots.get_mut(self.current) {
+            slot.session = Some(session);
+        }
+        let mut holding: Vec<_> = self
+            .slots
+            .iter_mut()
+            .filter_map(|slot| slot.session.as_mut())
+            .filter(|session| !session.view.response.body.is_empty())
+            .collect();
+        if holding.len() > KEPT_RESPONSES
+            && let Some(oldest) = holding.iter_mut().min_by_key(|session| session.parked)
+        {
+            oldest.view = View::default();
+        }
+    }
+    fn switch_to(&mut self, index: usize) {
+        self.park();
+        self.open_request(index);
+    }
+    fn add_request(&mut self, request: Request) {
+        self.workspace.requests.push(request);
+        self.add_slot();
+        self.switch_to(self.workspace.requests.len() - 1);
+    }
+    /// Removes requests while keeping the one being edited on screen if it survives.
+    fn remove_requests(&mut self, removed: impl Fn(usize, &Request) -> bool) {
+        self.park();
+        let doomed: Vec<_> = self
+            .workspace
+            .requests
+            .iter()
+            .enumerate()
+            .map(|(index, request)| removed(index, request))
+            .collect();
+        let before = doomed.iter().take(self.current).filter(|d| !**d).count();
+        let mut keep = doomed.iter().map(|d| !d);
+        self.workspace
+            .requests
+            .retain(|_| keep.next().unwrap_or(true));
+        let mut keep = doomed.iter().map(|d| !d);
+        self.slots.retain(|_| keep.next().unwrap_or(true));
+        self.open_request(before.min(self.workspace.requests.len().saturating_sub(1)));
+        let rows = self.rows();
+        self.tree_selected = rows
+            .iter()
+            .position(|n| *n == Node::Request(self.current))
+            .unwrap_or(self.tree_selected)
+            .min(rows.len().saturating_sub(1));
     }
     fn draft(&self) -> Request {
         Request {
@@ -274,9 +386,11 @@ impl App {
         }
     }
     fn select_request(&mut self, index: usize) {
-        self.sync();
-        self.current = index;
-        self.load_fields();
+        if index == self.current {
+            self.sync();
+        } else {
+            self.switch_to(index);
+        }
     }
     fn choose_tree(&mut self, index: usize, activate: bool) {
         let rows = self.rows();
@@ -293,15 +407,53 @@ impl App {
             }
         }
     }
-    fn save(&mut self) {
+    /// Saves, then leaves if `leaving` says so. When the file changed on disk this
+    /// opens a dialog instead, which continues from here.
+    fn save(&mut self, leaving: Option<bool>) -> Result<()> {
+        self.write(leaving, false)
+    }
+    fn write(&mut self, leaving: Option<bool>, overwrite: bool) -> Result<()> {
         self.sync();
-        match self.workspace.save(&self.path) {
-            Ok(()) => {
+        match self.file.save(&self.workspace, overwrite) {
+            Ok(Saved::Written) => {
                 self.dirty = false;
-                self.status = format!("Saved {}", self.path.display());
+                self.status = format!("Saved {}", self.file.path().display());
+                if let Some(picker) = leaving {
+                    self.finish_leave(picker);
+                }
+                Ok(())
             }
-            Err(error) => self.status = format!("Save failed: {error:#}"),
+            Ok(Saved::ChangedOnDisk) => {
+                self.dirty = true;
+                self.status = "Not saved: the workspace file changed on disk".into();
+                self.open_dialog(DialogKind::Conflict(leaving));
+                Ok(())
+            }
+            Err(error) => {
+                self.status = format!("Save failed: {error:#}");
+                Err(error.context("Save failed"))
+            }
         }
+    }
+    /// Drops everything unsaved and shows the file as it is on disk.
+    fn reload(&mut self) -> Result<()> {
+        let (workspace, file) = WorkspaceFile::open(self.file.path())?;
+        let open = self.has_request().then(|| self.draft());
+        let clipboard = std::mem::take(&mut self.clipboard);
+        *self = Self::new(workspace, file)?;
+        self.clipboard = clipboard;
+        if let Some(open) = open
+            && let Some(index) = self
+                .workspace
+                .requests
+                .iter()
+                .position(|r| r.name == open.name && r.collection == open.collection)
+        {
+            self.select_request(index);
+            self.reveal_current();
+        }
+        self.status = "Reloaded from disk; unsaved changes were discarded".into();
+        Ok(())
     }
     fn new_request(&mut self, duplicate: bool) {
         self.sync();
@@ -322,9 +474,7 @@ impl App {
                 ..Request::default()
             }
         };
-        self.workspace.requests.push(request);
-        self.current = self.workspace.requests.len() - 1;
-        self.load_fields();
+        self.add_request(request);
         self.reveal_current();
         self.history_mode = false;
         self.focus = Focus::Name;
@@ -334,13 +484,10 @@ impl App {
     fn restore_history(&mut self) {
         if let Some(entry) = self.workspace.history.get(self.history_selected) {
             let request = entry.request.clone();
-            self.sync();
             if !self.workspace.collections.contains(&request.collection) {
                 self.workspace.collections.push(request.collection.clone());
             }
-            self.workspace.requests.push(request);
-            self.current = self.workspace.requests.len() - 1;
-            self.load_fields();
+            self.add_request(request);
             self.reveal_current();
             self.history_mode = false;
             self.dirty = true;
@@ -357,6 +504,10 @@ impl App {
         };
         self.dialog = Some(Dialog::new(kind, &content));
         if let Some(dialog) = &mut self.dialog {
+            if matches!(dialog.kind, DialogKind::Conflict(_)) {
+                // Both choices lose somebody's work, so neither is the default.
+                dialog.focus = 3;
+            }
             if matches!(dialog.kind, DialogKind::RenameCollection(_)) {
                 dialog.editor.select_all();
             }
@@ -393,7 +544,7 @@ impl App {
         if self
             .dialog
             .as_ref()
-            .is_some_and(|d| matches!(d.kind, DialogKind::Leave(_)))
+            .is_some_and(|d| d.kind.choices().is_some())
         {
             return;
         }
@@ -415,15 +566,19 @@ impl App {
         }
     }
     fn apply_dialog(&mut self, dialog: &Dialog) -> bool {
+        self.apply(dialog, false)
+    }
+    /// With `leaving`, only updates the workspace in memory; the caller saves it.
+    fn apply(&mut self, dialog: &Dialog, leaving: bool) -> bool {
         let result = (|| -> Result<()> {
             match &dialog.kind {
                 DialogKind::Environment => {
                     self.workspace.environment =
                         serde_json::from_str::<Environment>(&value(&dialog.editor))?;
                     self.dirty = true;
-                    self.save();
-                    if self.dirty {
-                        anyhow::bail!("Environment applied in memory; save failed");
+                    if !leaving {
+                        self.save(None)
+                            .context("Environment applied in memory only")?;
                     }
                 }
                 DialogKind::NewCollection => {
@@ -440,12 +595,11 @@ impl App {
                 }
                 DialogKind::RenameCollection(old) => {
                     self.sync();
-                    let current = self.workspace.requests.get(self.current).cloned();
                     let name = value(&dialog.editor);
                     self.workspace.rename_collection(old, &name)?;
                     self.collapsed.remove(old);
-                    if current.is_some() {
-                        self.load_fields();
+                    if let Some(request) = self.workspace.requests.get(self.current) {
+                        self.fields[1] = text(&request.collection);
                     }
                     self.tree_selected = self
                         .rows()
@@ -463,47 +617,35 @@ impl App {
                     }
                 }
                 DialogKind::Delete(node) => {
-                    self.sync();
                     match node {
-                        Node::Collection(name) => self.workspace.delete_collection(name),
-                        Node::Request(index) => {
-                            self.workspace.requests.remove(*index);
+                        Node::Collection(name) => {
+                            self.workspace.collections.retain(|n| n != name);
+                            self.remove_requests(|_, request| request.collection == *name);
                         }
+                        Node::Request(index) => self.remove_requests(|i, _| i == *index),
                     }
-                    self.current = self
-                        .current
-                        .min(self.workspace.requests.len().saturating_sub(1));
-                    self.load_fields();
-                    self.tree_selected =
-                        self.tree_selected.min(self.rows().len().saturating_sub(1));
                     self.dirty = true;
                 }
                 DialogKind::Leave(picker) => {
                     if let Some(draft) = self.suspended.take()
-                        && matches!(
-                            draft.kind,
-                            DialogKind::Environment
-                                | DialogKind::NewCollection
-                                | DialogKind::RenameCollection(_)
-                        )
-                        && !self.apply_dialog(&draft)
+                        && draft.kind.edits_text()
+                        && !self.apply(&draft, true)
                     {
                         self.suspended = Some(draft);
                         anyhow::bail!("Resolve the dialog error before saving");
                     }
-                    self.save();
-                    if self.dirty {
-                        anyhow::bail!("Workspace was not saved");
-                    }
-                    self.finish_leave(*picker);
+                    self.save(Some(*picker))?;
                 }
+                DialogKind::Conflict(leaving) => self.write(*leaving, true)?,
                 DialogKind::Help => {}
             }
             Ok(())
         })();
         match result {
             Ok(()) => {
-                if !matches!(dialog.kind, DialogKind::Environment | DialogKind::Leave(_)) {
+                if dialog.kind.choices().is_none()
+                    && !matches!(dialog.kind, DialogKind::Environment)
+                {
                     self.status = "Updated · Ctrl+S to save workspace".into();
                 }
                 true
@@ -541,54 +683,25 @@ impl App {
             self.dialog = Some(dialog);
             return;
         }
-        if matches!(dialog.kind, DialogKind::Leave(_)) {
-            if key.code == KeyCode::Char('d') {
-                if let DialogKind::Leave(picker) = dialog.kind {
-                    self.finish_leave(picker);
-                }
-                self.suspended = None;
-                return;
-            }
-            if key.code == KeyCode::Char('s') {
-                if !self.apply_dialog(&dialog) {
-                    let mut restored = self.suspended.take().unwrap_or(dialog);
-                    restored.error = self.status.clone();
-                    self.dialog = Some(restored);
-                }
-                return;
-            }
-        }
-        if let DialogKind::Leave(picker) = dialog.kind {
-            match key.code {
+        if let Some(choices) = dialog.kind.choices() {
+            let buttons = choices.len() + 1;
+            let choice = match key.code {
                 KeyCode::Tab | KeyCode::BackTab => {
                     let back = key.code == KeyCode::BackTab || key.modifiers.contains(M::SHIFT);
-                    dialog.focus = (dialog.focus + if back { 3 } else { 1 }) % 4;
+                    dialog.focus = (dialog.focus + if back { buttons } else { 1 }) % (buttons + 1);
+                    None
                 }
-                KeyCode::Enter if dialog.focus == 2 => {
-                    self.finish_leave(picker);
-                    self.suspended = None;
-                    return;
-                }
-                KeyCode::Enter if dialog.focus == 3 => {
-                    self.dialog = self.suspended.take();
-                    return;
-                }
-                KeyCode::Enter => {
-                    if !self.apply_dialog(&dialog) {
-                        dialog.error = self.status.clone();
-                        self.dialog = Some(dialog);
-                    }
-                    return;
-                }
-                _ => {}
+                KeyCode::Enter => Some(dialog.focus.saturating_sub(1)),
+                KeyCode::Char(ch) => choices.iter().position(|(_, hotkey)| *hotkey == ch),
+                _ => None,
+            };
+            match choice {
+                Some(index) => self.choose(dialog, index),
+                None => self.dialog = Some(dialog),
             }
-            self.dialog = Some(dialog);
             return;
         }
-        let is_editor = matches!(
-            dialog.kind,
-            DialogKind::Environment | DialogKind::NewCollection | DialogKind::RenameCollection(_)
-        );
+        let is_editor = dialog.kind.edits_text();
         let is_move = matches!(dialog.kind, DialogKind::Move);
         match key.code {
             KeyCode::Tab | KeyCode::BackTab => {
@@ -639,6 +752,34 @@ impl App {
         }
         self.dialog = Some(dialog);
     }
+    /// Runs button `index` of a decision dialog; the index after the last one cancels.
+    fn choose(&mut self, dialog: Dialog, index: usize) {
+        let applied = match (&dialog.kind, index) {
+            (DialogKind::Leave(picker), 1) => {
+                self.finish_leave(*picker);
+                self.suspended = None;
+                true
+            }
+            (DialogKind::Conflict(_), 0) => match self.reload() {
+                Ok(()) => true,
+                Err(error) => {
+                    self.status = format!("Cannot reload: {error:#}");
+                    false
+                }
+            },
+            (DialogKind::Leave(_), 0) | (DialogKind::Conflict(_), 1) => self.apply_dialog(&dialog),
+            _ => {
+                self.dialog = self.suspended.take();
+                true
+            }
+        };
+        if !applied {
+            // A draft that could not be applied comes back with the reason.
+            let mut restored = self.suspended.take().unwrap_or(dialog);
+            restored.error = self.status.clone();
+            self.dialog = Some(restored);
+        }
+    }
     fn send(&mut self) {
         if !self.has_request() {
             self.status = "Create a request first (Ctrl+N)".into();
@@ -651,13 +792,16 @@ impl App {
         let request = self.draft();
         match http::build(&self.client, &request, &self.workspace.environment) {
             Ok(built) => {
-                self.response_label = format!("{} {}", request.method, request.name);
+                self.view = View {
+                    label: format!("{} {}", request.method, request.name),
+                    ..View::default()
+                };
                 self.flight = Some(Flight {
-                    task: tokio::spawn(http::execute(self.client.clone(), built)),
+                    task: tokio::spawn(http::execute(self.client.clone(), built.request)),
                     request,
+                    key: self.slots[self.current].key,
+                    note: built.note,
                 });
-                self.response = Response::default();
-                self.output.set("", "");
                 self.status = "Sending… · Esc cancels".into();
             }
             Err(error) => self.status = format!("Cannot send: {error:#}"),
@@ -668,7 +812,8 @@ impl App {
             return;
         }
         let flight = self.flight.take().unwrap();
-        let outcome = match flight.task.await {
+        let mut result = Response::default();
+        let mut outcome = match flight.task.await {
             Ok(Ok(response)) => {
                 let summary = format!(
                     "{} · {} ms · {} bytes{}",
@@ -681,17 +826,34 @@ impl App {
                         ""
                     }
                 );
-                self.response = response;
+                result = response;
                 summary
             }
             Ok(Err(error)) => {
-                self.response.body = format!("Request failed: {error:#}");
-                self.response.body.clone()
+                result.body = format!("Request failed: {error:#}");
+                result.body.clone()
             }
             Err(error) => format!("Request task failed: {error}"),
         };
-        self.output.set(&self.response.body, &self.response.headers);
-        self.status = outcome.clone();
+        if let Some(note) = flight.note {
+            outcome = format!("{outcome} · {note}");
+        }
+        // The request may have been closed or deleted while it was running.
+        let slot = self.slots.iter().position(|slot| slot.key == flight.key);
+        let view = match slot {
+            Some(index) if index == self.current => Some(&mut self.view),
+            Some(index) => self.slots[index].session.as_mut().map(|s| &mut s.view),
+            None => None,
+        };
+        if let Some(view) = view {
+            view.output.set(&result.body, &result.headers);
+            view.response = result;
+        }
+        self.status = if slot == Some(self.current) {
+            outcome.clone()
+        } else {
+            format!("{}: {outcome}", flight.request.name)
+        };
         self.workspace.history.insert(
             0,
             HistoryEntry {
@@ -720,7 +882,7 @@ impl App {
                 }
             }
         } else {
-            self.output.copy(self.response_tab)
+            self.view.output.copy(self.response_tab)
         };
         if let Some(status) = self.clipboard.copy(content) {
             self.status = status.into();
@@ -728,12 +890,7 @@ impl App {
     }
     pub fn paste(&mut self, content: &str) {
         if let Some(dialog) = &mut self.dialog {
-            if matches!(
-                dialog.kind,
-                DialogKind::Environment
-                    | DialogKind::NewCollection
-                    | DialogKind::RenameCollection(_)
-            ) {
+            if dialog.kind.edits_text() {
                 let content = if matches!(dialog.kind, DialogKind::Environment) {
                     content.into()
                 } else {
@@ -796,7 +953,9 @@ impl App {
                 self.focus = Focus::Requests;
                 *self.list_state.offset_mut() = 0;
             }
-            KeyCode::Char('s') if ctrl => self.save(),
+            KeyCode::Char('s') if ctrl => {
+                let _ = self.save(None);
+            }
             KeyCode::Char('n') if ctrl => self.new_request(false),
             KeyCode::Char('d') if ctrl => self.new_request(true),
             KeyCode::Char('g') if ctrl => self.open_dialog(DialogKind::NewCollection),
@@ -917,18 +1076,20 @@ impl App {
                 self.dirty = true;
             }
             Focus::Send if activate => self.send(),
-            Focus::Response => self.output.key(self.response_tab, key),
+            Focus::Response => self.view.output.key(self.response_tab, key),
             _ => {}
         }
     }
     fn scroll_response(&mut self, rows: i32, cols: i32) {
-        self.output.scroll(self.response_tab, rows, cols);
+        self.view.output.scroll(self.response_tab, rows, cols);
     }
     fn action(&mut self, action: Action) {
         match action {
             Action::Workspace => self.request_leave(true),
             Action::Environment => self.open_dialog(DialogKind::Environment),
-            Action::Save => self.save(),
+            Action::Save => {
+                let _ = self.save(None);
+            }
             Action::Help => self.open_dialog(DialogKind::Help),
             Action::NewRequest => self.new_request(false),
             Action::NewCollection => self.open_dialog(DialogKind::NewCollection),
@@ -975,12 +1136,13 @@ impl App {
             if down && let Some(index) = self.dialog_buttons.iter().position(|r| r.contains(point))
             {
                 let kind = &self.dialog.as_ref().unwrap().kind;
+                if kind.choices().is_some() {
+                    if let Some(dialog) = self.dialog.take() {
+                        self.choose(dialog, index);
+                    }
+                    return;
+                }
                 let key = match kind {
-                    DialogKind::Leave(_) => match index {
-                        0 => KeyCode::Char('s'),
-                        1 => KeyCode::Char('d'),
-                        _ => KeyCode::Esc,
-                    },
                     DialogKind::Help => KeyCode::Esc,
                     _ => {
                         if index == 0 {
@@ -1014,12 +1176,7 @@ impl App {
                             .clamp(0, self.workspace.collections.len().saturating_sub(1) as i32)
                             as usize;
                     }
-                } else if matches!(
-                    dialog.kind,
-                    DialogKind::Environment
-                        | DialogKind::NewCollection
-                        | DialogKind::RenameCollection(_)
-                ) {
+                } else if dialog.kind.edits_text() {
                     if down && self.dialog_rect.contains(point) {
                         dialog.focus = 0;
                         dialog.editor.cancel_selection();
@@ -1076,7 +1233,8 @@ impl App {
                 self.dragging = true;
             } else if self.focus == Focus::Response {
                 self.dragging =
-                    self.output
+                    self.view
+                        .output
                         .click(self.response_tab, self.response_rect, point, true);
             }
         }
@@ -1084,7 +1242,8 @@ impl App {
             if let Some(index) = self.field_index() {
                 click(&mut self.fields[index], self.field_rects[index], point);
             } else if self.focus == Focus::Response {
-                self.output
+                self.view
+                    .output
                     .click(self.response_tab, self.response_rect, point, false);
             }
         }
@@ -1436,22 +1595,23 @@ impl App {
         self.draw_tabs(frame, parts[4], false);
         self.response_rect = parts[5];
         self.hits.push((Action::Focus(Focus::Response), parts[5]));
-        let title = if !self.response.status.is_empty() {
+        let response = &self.view.response;
+        let title = if !response.status.is_empty() {
             format!(
                 " {} · {} ms · {} B{} ",
-                self.response.status,
-                self.response.elapsed_ms,
-                self.response.bytes,
-                if self.response.truncated {
+                response.status,
+                response.elapsed_ms,
+                response.bytes,
+                if response.truncated {
                     " · LIMITED"
                 } else {
                     ""
                 }
             )
         } else {
-            format!(" {} ", self.response_label)
+            format!(" {} ", self.view.label)
         };
-        self.output.draw(
+        self.view.output.draw(
             frame,
             self.response_tab,
             parts[5],
@@ -1501,7 +1661,7 @@ impl App {
         let height = match dialog.kind {
             DialogKind::Environment | DialogKind::Help => area.height.saturating_sub(4),
             DialogKind::Move => 18,
-            DialogKind::Leave(_) | DialogKind::Delete(_) => 11,
+            DialogKind::Leave(_) | DialogKind::Conflict(_) | DialogKind::Delete(_) => 11,
             _ => 8,
         };
         let rect = centered(area, area.width.saturating_sub(8).min(86), height);
@@ -1588,6 +1748,16 @@ impl App {
                     parts[0],
                 );
             }
+            DialogKind::Conflict(_) => {
+                frame.render_widget(
+                    Paragraph::new(
+                        "Another program changed this workspace file.\nReload discards your unsaved changes and shows the file.\nOverwrite replaces the file with your version.\nr: Reload · o: Overwrite · Esc: Cancel",
+                    )
+                    .wrap(Wrap { trim: false })
+                    .block(panel(" File changed on disk ", true)),
+                    parts[0],
+                );
+            }
             DialogKind::Help => {
                 frame.render_widget(
                     Paragraph::new(HELP)
@@ -1614,6 +1784,7 @@ impl App {
         );
         let labels: &[&str] = match dialog.kind {
             DialogKind::Leave(_) => &["Save", "Discard", "Cancel"],
+            DialogKind::Conflict(_) => &["Reload", "Overwrite", "Cancel"],
             DialogKind::Delete(_) => &["Delete", "Cancel"],
             DialogKind::Help => &["Close"],
             DialogKind::Environment => &["Apply & save", "Cancel"],
@@ -1628,6 +1799,23 @@ impl App {
             button(frame, label, self.dialog_buttons[i], dialog.focus == i + 1);
         }
     }
+}
+/// Editors in the order of `FIELDS`.
+fn editors(request: &Request) -> Vec<TextArea<'static>> {
+    let mut fields: Vec<_> = [
+        &request.name,
+        &request.collection,
+        &request.url,
+        &request.params,
+        &request.headers,
+        &request.body,
+        &request.bearer,
+    ]
+    .iter()
+    .map(|s| text(s))
+    .collect();
+    fields[6].set_mask_char('•');
+    fields
 }
 impl Drop for App {
     fn drop(&mut self) {
@@ -1665,7 +1853,7 @@ mod tests {
                 ],
                 ..Workspace::default()
             },
-            PathBuf::from("/unused/workspace.json"),
+            WorkspaceFile::unsaved("/unused/workspace.json"),
         )
         .unwrap()
     }
@@ -2079,13 +2267,14 @@ mod tests {
         let mut app = sample();
         let dir = std::env::temp_dir().join(format!("postrust-leave-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        app.path = dir.join("workspace.json");
+        let path = dir.join("workspace.json");
+        app.file = WorkspaceFile::unsaved(&path);
         app.tree_selected = 0;
         app.delete();
         ctrl(&mut app, 'w');
         key(&mut app, KeyCode::Char('s'));
         assert!(app.should_leave());
-        let saved = Workspace::load(&app.path).unwrap();
+        let saved = WorkspaceFile::open(&path).unwrap().0;
         assert_eq!(saved.requests.len(), 3);
         assert!(saved.collections.contains(&"Accounts".into()));
         std::fs::remove_dir_all(dir).unwrap();
@@ -2158,9 +2347,11 @@ mod tests {
     #[test]
     fn output_mouse_selection_copies_only_selected_text_into_the_request() {
         let mut app = sample();
-        app.response.body = "response 世界\nsecond line".into();
-        app.response.headers = "x-token: value".into();
-        app.output.set(&app.response.body, &app.response.headers);
+        app.view.response.body = "response 世界\nsecond line".into();
+        app.view.response.headers = "x-token: value".into();
+        app.view
+            .output
+            .set(&app.view.response.body, &app.view.response.headers);
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
         let rect = app.response_rect;
@@ -2189,7 +2380,7 @@ mod tests {
         key(&mut app, KeyCode::Delete);
         key(&mut app, KeyCode::Backspace);
         assert!(!app.dirty);
-        assert_eq!(app.output.copy(0), "response");
+        assert_eq!(app.view.output.copy(0), "response");
         app.key(KeyEvent::new(KeyCode::Char('3'), M::ALT));
         ctrl(&mut app, 'v');
         assert_eq!(value(&app.fields[5]), "response");
@@ -2242,5 +2433,178 @@ mod tests {
         key(&mut app, KeyCode::Esc);
         assert!(app.flight.is_none());
         assert_eq!(app.status, "Request cancelled");
+    }
+    async fn finish(app: &mut App) {
+        for _ in 0..500 {
+            app.poll().await;
+            if app.flight.is_none() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("The request did not finish");
+    }
+    /// Answers one request per body and returns the base URL.
+    async fn serve(bodies: &'static [&'static str]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for body in bodies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = vec![0; 65536];
+                let _ = socket.read(&mut request).await.unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(body.as_bytes()).await.unwrap();
+            }
+        });
+        format!("http://{address}")
+    }
+    fn temporary(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("postrust-app-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    #[tokio::test]
+    async fn each_request_keeps_its_own_response_and_undo_history() {
+        let mut app = sample();
+        let url = serve(&[r#"{"from":"first"}"#, r#"{"from":"second"}"#]).await;
+        app.focus = Focus::Url;
+        app.fields[2] = text(&url);
+        key(&mut app, KeyCode::End);
+        app.paste("/edited");
+        app.send();
+        finish(&mut app).await;
+        assert!(app.view.output.copy(0).contains("first"));
+        app.select_request(1);
+        assert_eq!(app.view.output.copy(0), "");
+        assert_eq!(app.view.label, "No request sent");
+        app.fields[2] = text(&url);
+        app.send();
+        // The answer belongs to the request that was sent, not to the one on screen.
+        app.select_request(2);
+        finish(&mut app).await;
+        assert_eq!(app.view.output.copy(0), "");
+        assert!(app.status.starts_with("Create account: 200 OK"));
+        app.select_request(1);
+        assert!(app.view.output.copy(0).contains("second"));
+        app.select_request(0);
+        assert!(app.view.output.copy(0).contains("first"));
+        app.focus = Focus::Url;
+        let edited = value(&app.fields[2]);
+        ctrl(&mut app, 'z');
+        assert_ne!(value(&app.fields[2]), edited);
+    }
+    #[test]
+    fn only_recent_responses_are_kept_in_memory() {
+        let mut app = sample();
+        for index in 0..KEPT_RESPONSES + 5 {
+            app.add_request(Request {
+                name: format!("Request {index}"),
+                ..Request::default()
+            });
+            app.view.response.body = "body".into();
+        }
+        app.park();
+        app.open_request(0);
+        let kept: Vec<_> = app
+            .slots
+            .iter()
+            .filter_map(|slot| slot.session.as_ref())
+            .map(|session| !session.view.response.body.is_empty())
+            .collect();
+        assert_eq!(kept.iter().filter(|kept| **kept).count(), KEPT_RESPONSES);
+        assert!(kept.last().unwrap());
+    }
+    #[test]
+    fn deleting_another_collection_keeps_the_request_being_edited() {
+        let mut app = sample();
+        app.select_request(2);
+        app.focus = Focus::Url;
+        app.paste("/draft");
+        app.tree_selected = 0;
+        app.delete();
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.workspace.requests.len(), 1);
+        assert_eq!(value(&app.fields[0]), "List orders");
+        assert!(value(&app.fields[2]).contains("/draft"));
+        assert_eq!(app.selected_node(), Some(Node::Request(0)));
+        ctrl(&mut app, 'z');
+        assert!(!value(&app.fields[2]).contains("/draft"));
+    }
+    #[test]
+    fn renaming_a_collection_updates_requests_that_are_not_on_screen() {
+        let mut app = sample();
+        app.select_request(1);
+        app.open_dialog(DialogKind::RenameCollection("Accounts".into()));
+        app.dialog.as_mut().unwrap().editor.select_all();
+        app.paste("People");
+        key(&mut app, KeyCode::Enter);
+        app.select_request(0);
+        assert_eq!(value(&app.fields[1]), "People");
+        app.select_request(2);
+        assert_eq!(app.workspace.requests[0].collection, "People");
+    }
+    #[test]
+    fn a_file_changed_on_disk_asks_before_saving() {
+        let dir = temporary("conflict");
+        let path = dir.join("workspace.json");
+        let mut app = sample();
+        app.file = WorkspaceFile::create(&app.workspace, &path).unwrap();
+        app.select_request(2);
+        let change = |name: &str| {
+            let (mut workspace, mut file) = WorkspaceFile::open(&path).unwrap();
+            workspace.add_collection(name).unwrap();
+            file.save(&workspace, false).unwrap();
+        };
+        let on_disk = |name: &str| {
+            let (workspace, _) = WorkspaceFile::open(&path).unwrap();
+            workspace.collections.contains(&name.to_string())
+        };
+        change("Theirs");
+        app.new_request(false);
+        ctrl(&mut app, 's');
+        assert!(matches!(
+            app.dialog.as_ref().unwrap().kind,
+            DialogKind::Conflict(None)
+        ));
+        for (width, height) in [(72, 26), (120, 40)] {
+            let mut terminal =
+                Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+            terminal.draw(|f| app.draw(f)).unwrap();
+            let screen = snapshot(&terminal);
+            for label in ["Reload", "Overwrite", "Cancel", "Esc: Cancel"] {
+                assert!(screen.contains(label), "Missing {label}:\n{screen}");
+            }
+        }
+        // Enter must not discard anybody's work by default.
+        key(&mut app, KeyCode::Enter);
+        assert!(app.dialog.is_none() && app.dirty);
+        assert!(on_disk("Theirs"));
+        ctrl(&mut app, 's');
+        key(&mut app, KeyCode::Char('o'));
+        assert!(!app.dirty);
+        assert!(!on_disk("Theirs"));
+        change("Theirs again");
+        app.select_request(2);
+        app.dirty = true;
+        ctrl(&mut app, 's');
+        key(&mut app, KeyCode::Char('r'));
+        assert!(!app.dirty);
+        assert!(app.workspace.collections.contains(&"Theirs again".into()));
+        assert_eq!(value(&app.fields[0]), "List orders");
+        // Leaving continues after the conflict is resolved.
+        change("Theirs once more");
+        app.dirty = true;
+        ctrl(&mut app, 'w');
+        key(&mut app, KeyCode::Char('s'));
+        assert!(!app.should_leave());
+        key(&mut app, KeyCode::Char('o'));
+        assert!(app.should_leave());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

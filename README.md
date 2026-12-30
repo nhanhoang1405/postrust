@@ -24,7 +24,7 @@ cargo install --path . --locked
 postrust
 ```
 
-The current version is **0.1.0**. See [CHANGELOG.md](CHANGELOG.md) for release notes. GitHub installation is available; the crate is not yet published to crates.io.
+The current version is **0.1.1**. See [CHANGELOG.md](CHANGELOG.md) for release notes. GitHub installation is available; the crate is not yet published to crates.io.
 
 ## Workspaces
 
@@ -65,7 +65,7 @@ The collection tab shows the workspace name and groups requests under expandable
 
 Dialogs support Tab, Shift+Tab, Enter, Esc, and clickable Apply / Cancel buttons. Deleting a collection explicitly shows the number of contained requests to be removed. Deleting all requests leaves a usable empty workspace.
 
-The request editor includes a request name, a collection selector, method, URL, and Params / Headers / Body / Auth tabs. Alt+1/2/3/4 selects those tabs directly; F4 / Shift+F4 cycles them. Tab in the workbench visits only Collections, Method, URL, the active request editor, and Output; action buttons, name and collection fields remain clickable. Switching requests preserves drafts in memory. Ctrl+S saves all workspace changes.
+The request editor includes a request name, a collection selector, method, URL, and Params / Headers / Body / Auth tabs. Alt+1/2/3/4 selects those tabs directly; F4 / Shift+F4 cycles them. Tab in the workbench visits only Collections, Method, URL, the active request editor, and Output; action buttons, name and collection fields remain clickable. Switching requests preserves drafts and undo history in memory, and each request shows its own last response. The 20 most recent responses are kept until you leave the workspace. Ctrl+S saves all workspace changes.
 
 ## Workspace environment
 
@@ -91,9 +91,9 @@ Click Method or use arrows while it is focused to choose GET, POST, PUT, PATCH, 
 - **Params:** one `key=value` per line. Keys and values are URL encoded; existing URL parameters and repeated keys are retained.
 - **Headers:** one `Name: value` per line. New requests start with `accept: */*` and `Content-Type: application/json`. Blank lines and `#` comments are ignored in both Params and Headers.
 - **Body:** raw multiline text. JSON Content-Type is supplied by default; change it in Headers for other body formats. URL-encoded form text works with the corresponding Content-Type.
-- **Auth:** a masked bearer token, optionally `{{token}}`. Other authentication headers can be entered in Headers; basic credentials can be supplied in the URL.
+- **Auth:** a masked bearer token, optionally `{{token}}`. Other authentication headers can be entered in Headers; basic credentials can be supplied in the URL. A token in Auth replaces both, so only one `Authorization` header is ever sent; the status line says when that happens.
 
-**F5 / Send F5** sends asynchronously. The UI stays responsive; Esc cancels an in-flight request. Responses show status, duration, size, pretty-printed JSON or text, and a separate Headers tab. HTTP errors such as 400/500 and redirects remain inspectable. Redirects are not automatically followed. Requests time out after 30 seconds with a 10-second connection timeout. TLS certificate verification is enabled.
+**F5 / Send F5** sends asynchronously. The UI stays responsive; Esc cancels an in-flight request. Responses show status, duration, size, indented JSON or text, and a separate Headers tab. Indentation never changes the data: key order, numbers and duplicate keys appear exactly as the server sent them. HTTP errors such as 400/500 and redirects remain inspectable. Redirects are not automatically followed. Requests time out after 30 seconds with a 10-second connection timeout. TLS certificate verification is enabled.
 
 Responses retain up to **2 MiB** after decompression and label truncated previews. Non-UTF-8 text uses replacement characters. The response viewer supports vertical and horizontal scrolling. **History** / F8 shows the last 50 completed attempts, including network failures. Enter or click restores an attempt as a new request. Response bodies are not persisted in history.
 
@@ -135,7 +135,7 @@ Ctrl+C asks the terminal to write to its host clipboard using OSC 52. The termin
 
 New workspaces with automatic paths are stored under `~/.config/postrust/workspaces/` on Linux, respecting `XDG_CONFIG_HOME`, or the platform config directory elsewhere. The chooser remembers recently opened external paths. The previous `~/.config/postrust/workspace.json` is also discovered.
 
-Ctrl+S saves requests, collections, the environment, and history. Saves use a temporary file and atomic replacement, with Unix mode **0600**. Invalid existing files are preserved. Workspace files contain plain text, including saved credentials. Process environment values are resolved only when sending, so `{{API_TOKEN}}` stays a placeholder in saved requests.
+Ctrl+S saves requests, collections, the environment, and history. Saves use a temporary file and atomic replacement, with Unix mode **0600**. Invalid existing files are preserved. If another program or postrust window changed the file since it was opened, saving asks whether to reload it, overwrite it, or cancel. Workspace files contain plain text, including saved credentials. Process environment values are resolved only when sending, so `{{API_TOKEN}}` stays a placeholder in saved requests.
 
 Postman collection import/export, multipart uploads, cookie management, OAuth flows, scripts/assertions, WebSocket, and binary downloads are not implemented.
 
@@ -168,6 +168,7 @@ GitHub Actions runs these checks and verifies the declared Rust 1.88 minimum. Th
 - `src/output.rs`: read-only response selection, copying and scrolling.
 - `src/model.rs`: workspace storage, collections, environment resolution and migration.
 - `src/http.rs`: request building, transport and response limits.
+- `src/json.rs`: JSON indentation that leaves values untouched.
 - `src/clipboard.rs`: terminal clipboard writes, desktop clipboard reads, and internal fallback.
 
 Uses Ratatui, Crossterm, ratatui-textarea, reqwest/Tokio, serde, and arboard. Follows standard Cargo layout and Rustfmt/Clippy defaults, with layout and interaction conventions taken from the adjacent dbrust project.

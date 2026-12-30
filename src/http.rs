@@ -1,8 +1,11 @@
-use crate::model::{Environment, Request};
+use crate::{
+    json,
+    model::{Environment, Request},
+};
 use anyhow::{Context, Result, bail};
 use reqwest::{
     Client, Method,
-    header::{HeaderMap, HeaderName, HeaderValue},
+    header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
 };
 use std::time::{Duration, Instant};
 
@@ -24,7 +27,13 @@ pub fn client() -> Result<Client> {
         .redirect(reqwest::redirect::Policy::none())
         .build()?)
 }
-pub fn build(client: &Client, request: &Request, env: &Environment) -> Result<reqwest::Request> {
+/// A request ready to send, with anything the user should know about how it was built.
+#[derive(Debug)]
+pub struct Prepared {
+    pub request: reqwest::Request,
+    pub note: Option<&'static str>,
+}
+pub fn build(client: &Client, request: &Request, env: &Environment) -> Result<Prepared> {
     let method = Method::from_bytes(request.method.as_bytes())?;
     let mut url = reqwest::Url::parse(&env.resolve(&request.url)?)
         .context("Enter an absolute HTTP(S) URL")?;
@@ -60,18 +69,35 @@ pub fn build(client: &Client, request: &Request, env: &Environment) -> Result<re
         );
     }
     let mut builder = client.request(method, url).headers(headers);
-    if !request.bearer.trim().is_empty() {
-        builder = builder.bearer_auth(env.resolve(request.bearer.trim())?);
-    }
     if !request.body.is_empty() {
         builder = builder.body(env.resolve(&request.body)?);
     }
-    builder.build().context("Cannot build request")
+    let mut built = builder.build().context("Cannot build request")?;
+    let mut note = None;
+    if !request.bearer.trim().is_empty() {
+        let token = env.resolve(request.bearer.trim())?;
+        let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+            .context("The Auth token contains characters that headers do not allow")?;
+        value.set_sensitive(true);
+        // Replaces credentials from the Headers tab or the URL: servers reject two of these.
+        if built.headers_mut().insert(AUTHORIZATION, value).is_some() {
+            note = Some("Auth tab replaced the other Authorization value");
+        }
+    }
+    Ok(Prepared {
+        request: built,
+        note,
+    })
 }
 pub async fn execute(client: Client, request: reqwest::Request) -> Result<Response> {
     let started = Instant::now();
     let mut response = client.execute(request).await.context("Request failed")?;
     let status = response.status().to_string();
+    let is_json = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("json"));
     let headers = response
         .headers()
         .iter()
@@ -88,11 +114,13 @@ pub async fn execute(client: Client, request: reqwest::Request) -> Result<Respon
             break;
         }
     }
-    let body = if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-        serde_json::to_string_pretty(&value)?
+    let text = String::from_utf8_lossy(&bytes);
+    let body = if truncated && is_json {
+        json::pretty_prefix(&text)
     } else {
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
+        json::pretty(&text)
+    }
+    .unwrap_or_else(|| text.into_owned());
     Ok(Response {
         status,
         headers,
@@ -118,7 +146,9 @@ mod tests {
     fn new_requests_send_wildcard_accept_and_json_content_type() {
         let request = Request::default();
         let client = client().unwrap();
-        let built = build(&client, &request, &Environment::default()).unwrap();
+        let built = build(&client, &request, &Environment::default())
+            .unwrap()
+            .request;
         assert_eq!(built.headers()["accept"], "*/*");
         assert_eq!(built.headers()["content-type"], "application/json");
         let saved: Request = serde_json::from_str(r#"{"headers":"Accept: text/plain"}"#).unwrap();
@@ -135,7 +165,9 @@ mod tests {
             bearer: "abc123".into(),
             ..Request::default()
         };
-        let built = build(&client().unwrap(), &request, &Environment::default()).unwrap();
+        let built = build(&client().unwrap(), &request, &Environment::default())
+            .unwrap()
+            .request;
         assert_eq!(built.method(), Method::POST);
         assert_eq!(
             built.url().query_pairs().collect::<Vec<_>>()[1].1,
@@ -147,6 +179,36 @@ mod tests {
                 .unwrap()
                 .contains("http://localhost:8000")
         );
+    }
+    #[test]
+    fn auth_tab_sends_one_authorization_header_and_reports_what_it_replaced() {
+        let client = client().unwrap();
+        let mut request = Request {
+            url: "http://user:password@localhost/".into(),
+            headers: "Authorization: Basic abc".into(),
+            bearer: "token".into(),
+            ..Request::default()
+        };
+        for expected in [true, true, false] {
+            let built = build(&client, &request, &Environment::default()).unwrap();
+            let values: Vec<_> = built
+                .request
+                .headers()
+                .get_all(AUTHORIZATION)
+                .iter()
+                .collect();
+            assert_eq!(values, ["Bearer token"]);
+            assert_eq!(built.note.is_some(), expected);
+            if request.headers.is_empty() {
+                request.url = "http://localhost/".into();
+            }
+            request.headers.clear();
+        }
+        request.bearer.clear();
+        request.headers = "Authorization: Basic abc".into();
+        let built = build(&client, &request, &Environment::default()).unwrap();
+        assert_eq!(built.request.headers()[AUTHORIZATION], "Basic abc");
+        assert!(built.note.is_none());
     }
     #[test]
     fn rejects_invalid_headers_missing_variables_and_non_http_urls() {
@@ -181,7 +243,9 @@ mod tests {
         let client = client().unwrap();
         let response = execute(
             client.clone(),
-            build(&client, &request, &Environment::default()).unwrap(),
+            build(&client, &request, &Environment::default())
+                .unwrap()
+                .request,
         )
         .await
         .unwrap();
@@ -222,7 +286,9 @@ mod tests {
         };
         let response = execute(
             client.clone(),
-            build(&client, &request, &Environment::default()).unwrap(),
+            build(&client, &request, &Environment::default())
+                .unwrap()
+                .request,
         )
         .await
         .unwrap();

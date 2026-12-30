@@ -1,6 +1,7 @@
 mod app;
 mod clipboard;
 mod http;
+mod json;
 mod launcher;
 mod model;
 mod output;
@@ -50,10 +51,9 @@ async fn main() -> Result<()> {
     let mut launcher = launcher::Launcher::new()?;
     let mut active = if let Some(path) = workspace_path {
         if path.exists() {
-            let workspace = model::Workspace::load(&path)?;
-            let path = std::fs::canonicalize(path)?;
-            launcher.remember(path.clone());
-            Some(app::App::new(workspace, path)?)
+            let (workspace, file) = model::WorkspaceFile::open(&path)?;
+            launcher.remember(file.path().to_path_buf());
+            Some(app::App::new(workspace, file)?)
         } else {
             launcher.prefill(path);
             None
@@ -103,9 +103,9 @@ async fn main() -> Result<()> {
             launcher.return_to_list();
         }
         if active.is_none()
-            && let Some((workspace, path)) = launcher.take_opened()
+            && let Some((workspace, file)) = launcher.take_opened()
         {
-            active = Some(app::App::new(workspace, path)?);
+            active = Some(app::App::new(workspace, file)?);
         }
     }
     Ok(())

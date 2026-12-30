@@ -1,6 +1,6 @@
 [package]
 name = "postrust"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 description = "An approachable terminal HTTP workbench"
@@ -9,7 +9,7 @@ repository = "https://github.com/nhanhoang1405/postrust"
 readme = "README.md"
 keywords = ["http", "api", "terminal", "tui", "postman"]
 categories = ["command-line-utilities", "web-programming::http-client"]
-include = ["src/**", "scripts/*.py", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "CHANGELOG.md"]
+include = ["src/**", "scripts/*.py", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "CHANGELOG.md", "ROADMAP.md"]
 
 [dependencies]
 anyhow = "1"

@@ -1,6 +1,6 @@
 use crate::{
     clipboard::TextClipboard,
-    model::{self, Workspace},
+    model::{self, Workspace, WorkspaceFile},
     ui::*,
 };
 use anyhow::{Context, Result};
@@ -24,7 +24,7 @@ pub struct Launcher {
     clipboard: TextClipboard,
     status: String,
     quit: bool,
-    pending: Option<(Workspace, PathBuf)>,
+    pending: Option<(Workspace, WorkspaceFile)>,
     tabs: Vec<Rect>,
     fields: Vec<(usize, Rect)>,
     action: Rect,
@@ -102,7 +102,7 @@ impl Launcher {
     pub fn should_quit(&self) -> bool {
         self.quit
     }
-    pub fn take_opened(&mut self) -> Option<(Workspace, PathBuf)> {
+    pub fn take_opened(&mut self) -> Option<(Workspace, WorkspaceFile)> {
         self.pending.take()
     }
     pub fn remember(&mut self, path: PathBuf) {
@@ -112,17 +112,17 @@ impl Launcher {
         self.names = self.paths.iter().map(|p| workspace_title(p)).collect();
         let result = (|| -> Result<()> {
             fs::create_dir_all(&self.root)?;
-            let temporary = self.root.join("recent-workspaces.tmp");
-            model::private_write(&temporary, &serde_json::to_vec_pretty(&self.paths)?)?;
-            fs::rename(temporary, self.root.join("recent-workspaces.json"))?;
-            Ok(())
+            model::atomic_write(
+                &self.root.join("recent-workspaces.json"),
+                &serde_json::to_vec_pretty(&self.paths)?,
+            )
         })();
         if let Err(error) = result {
             self.status = format!("Workspace opened; could not save recent list: {error:#}");
         }
     }
     fn activate(&mut self) {
-        let result = (|| -> Result<(Workspace, PathBuf)> {
+        let result = (|| -> Result<(Workspace, WorkspaceFile)> {
             let path = if self.mode == 0 {
                 self.paths
                     .get(self.selected)
@@ -149,7 +149,7 @@ impl Launcher {
                 }
                 PathBuf::from(path.trim())
             };
-            let workspace = if self.mode == 1 {
+            if self.mode == 1 {
                 let workspace = Workspace {
                     name: value(&self.name).trim().into(),
                     ..Workspace::default()
@@ -157,17 +157,16 @@ impl Launcher {
                 if workspace.name.is_empty() {
                     anyhow::bail!("Enter a workspace name");
                 }
-                workspace.create(&path)?;
-                workspace
+                let file = WorkspaceFile::create(&workspace, &path)?;
+                Ok((workspace, file))
             } else {
-                Workspace::load(&path)?
-            };
-            Ok((workspace, fs::canonicalize(&path)?))
+                WorkspaceFile::open(&path)
+            }
         })();
         match result {
-            Ok((workspace, path)) => {
-                self.remember(path.clone());
-                self.pending = Some((workspace, path));
+            Ok((workspace, file)) => {
+                self.remember(file.path().to_path_buf());
+                self.pending = Some((workspace, file));
             }
             Err(error) => self.status = format!("Cannot enter workspace: {error:#}"),
         }
@@ -435,7 +434,8 @@ mod tests {
         let mut launcher = Launcher::at(root.clone()).unwrap();
         launcher.name = text("School API");
         launcher.activate();
-        let (workspace, path) = launcher.take_opened().unwrap();
+        let (workspace, file) = launcher.take_opened().unwrap();
+        let path = file.path().to_path_buf();
         assert_eq!(workspace.name, "School API");
         assert!(path.is_file());
         launcher.activate();

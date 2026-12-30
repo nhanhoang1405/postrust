@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.1 — 2026-12-30
+
+- Show response JSON exactly as the server sent it. Keys were sorted, large numbers rounded and duplicate keys dropped.
+- Ask before saving over a workspace file that changed on disk, instead of silently replacing it.
+- Keep each request's own response and undo history when switching between requests.
+- Send one `Authorization` header when both the Auth tab and the Headers tab or URL provide one.
+- Keep the request being edited on screen when another collection is deleted.
+- Save normally when an interrupted save left a temporary file behind.
+
 ## 0.1.0 — 2026-11-11
 
 Initial release of postrust, a terminal HTTP workbench inspired by ATAC and dbrust.
